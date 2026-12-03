@@ -1,10 +1,13 @@
 import json, os, sqlite3, uuid
+from contextvars import ContextVar
 from pathlib import Path
 from datetime import datetime, timezone
 ROOT = Path(os.getenv('DATA_DIR', str(Path(__file__).resolve().parent.parent / 'data')))
 ROOT.mkdir(parents=True, exist_ok=True)
 FILES = ROOT / 'files'
 FILES.mkdir(exist_ok=True)
+job_actor=ContextVar('job_actor',default=None)
+job_roles=ContextVar('job_roles',default=())
 def now(): return datetime.now(timezone.utc).isoformat()
 def uid(): return uuid.uuid4().hex
 
@@ -38,11 +41,95 @@ def init():
         CREATE TABLE IF NOT EXISTS admin_audit(id TEXT PRIMARY KEY,actor TEXT,action TEXT,target_id TEXT,created_at TEXT);
         INSERT OR IGNORE INTO migrations VALUES(2);
         ''')
+        if not c.execute('SELECT 1 FROM migrations WHERE version=3').fetchone():
+            # Existing projects stay unclassified. No line or product is inferred from a name.
+            columns={r['name'] for r in c.execute('PRAGMA table_info(projects)')}
+            for name,definition in [('product_line','TEXT'),('product_id','TEXT'),('project_type',"TEXT NOT NULL DEFAULT 'legacy'"),('source_version_id','TEXT')]:
+                if name not in columns:c.execute(f'ALTER TABLE projects ADD COLUMN {name} {definition}')
+            c.executescript('''
+            CREATE TABLE IF NOT EXISTS product_lines(code TEXT PRIMARY KEY,name TEXT NOT NULL);
+            INSERT OR IGNORE INTO product_lines VALUES('PA','PA');
+            INSERT OR IGNORE INTO product_lines VALUES('PBX','PBX');
+            CREATE TABLE IF NOT EXISTS line_grants(user_id TEXT NOT NULL,line TEXT NOT NULL,PRIMARY KEY(user_id,line));
+            CREATE TABLE IF NOT EXISTS account_roles(user_id TEXT NOT NULL,role TEXT NOT NULL,PRIMARY KEY(user_id,role));
+            CREATE TABLE IF NOT EXISTS products(id TEXT PRIMARY KEY,line TEXT NOT NULL,name TEXT NOT NULL,model TEXT NOT NULL,status TEXT NOT NULL,owner TEXT NOT NULL,target_scenario TEXT NOT NULL,origin TEXT NOT NULL,created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS product_members(product_id TEXT NOT NULL,user_id TEXT NOT NULL,role TEXT NOT NULL,PRIMARY KEY(product_id,user_id));
+            CREATE TABLE IF NOT EXISTS project_role_grants(project_id TEXT NOT NULL,user_id TEXT NOT NULL,role TEXT NOT NULL,PRIMARY KEY(project_id,user_id,role));
+            CREATE TABLE IF NOT EXISTS release_versions(id TEXT PRIMARY KEY,product_id TEXT NOT NULL,project_id TEXT,kind TEXT NOT NULL,hardware_version TEXT NOT NULL,firmware_version TEXT NOT NULL,released_at TEXT,previous_id TEXT,change_note TEXT NOT NULL,snapshot TEXT NOT NULL,created_at TEXT NOT NULL,author TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS product_files(id TEXT PRIMARY KEY,product_id TEXT NOT NULL,version_id TEXT,category TEXT NOT NULL,name TEXT NOT NULL,path TEXT NOT NULL,mime TEXT NOT NULL,file_version INTEGER NOT NULL,previous_id TEXT,uploader TEXT NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS product_feedback(id TEXT PRIMARY KEY,product_id TEXT NOT NULL,version_id TEXT,source TEXT NOT NULL,quote TEXT NOT NULL,issue TEXT NOT NULL,status TEXT NOT NULL,submitted_by TEXT NOT NULL,created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS stage_events(id TEXT PRIMARY KEY,project_id TEXT NOT NULL,stage TEXT NOT NULL,track TEXT NOT NULL,status TEXT NOT NULL,owner TEXT NOT NULL,plan_start TEXT,plan_end TEXT,actual_done TEXT,blocker TEXT NOT NULL,reason TEXT NOT NULL,output_ids TEXT NOT NULL,decision TEXT NOT NULL,author TEXT NOT NULL,created_at TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS products_line ON products(line);
+            CREATE INDEX IF NOT EXISTS release_product ON release_versions(product_id);
+            CREATE INDEX IF NOT EXISTS product_files_product ON product_files(product_id);
+            CREATE INDEX IF NOT EXISTS stage_events_project ON stage_events(project_id);
+            INSERT OR IGNORE INTO account_roles SELECT user_id,role FROM account_settings WHERE role IN ('sales','marketing');
+            INSERT OR IGNORE INTO migrations VALUES(3);
+            ''')
+        c.executescript('''
+        CREATE TABLE IF NOT EXISTS product_catalogs(id TEXT PRIMARY KEY,product_id TEXT NOT NULL,source_file_id TEXT NOT NULL,data TEXT NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS product_jobs(id TEXT PRIMARY KEY,product_id TEXT NOT NULL,kind TEXT NOT NULL,status TEXT NOT NULL,result TEXT,error TEXT,created_at TEXT NOT NULL,finished_at TEXT);
+        CREATE INDEX IF NOT EXISTS product_catalogs_product ON product_catalogs(product_id);
+        INSERT OR IGNORE INTO migrations VALUES(4);
+        ''')
+        if 'active_line' not in {r['name'] for r in c.execute('PRAGMA table_info(sessions)')}:
+            c.execute('ALTER TABLE sessions ADD COLUMN active_line TEXT')
+        c.execute('INSERT OR IGNORE INTO migrations VALUES(5)')
+        c.executescript('''
+        CREATE TABLE IF NOT EXISTS product_file_reviews(id TEXT PRIMARY KEY,product_id TEXT NOT NULL,file_id TEXT NOT NULL,
+            discipline TEXT NOT NULL,conclusion TEXT NOT NULL,comment TEXT NOT NULL,reviewer TEXT NOT NULL,created_at TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS product_file_reviews_file ON product_file_reviews(file_id);
+        INSERT OR IGNORE INTO migrations VALUES(6);
+        ''')
+        c.executescript('''
+        CREATE TABLE IF NOT EXISTS product_translation_cache(product_id TEXT NOT NULL,source_hash TEXT NOT NULL,
+            english TEXT NOT NULL,PRIMARY KEY(product_id,source_hash));
+        INSERT OR IGNORE INTO migrations VALUES(7);
+        ''')
+        c.executescript('''
+        CREATE TABLE IF NOT EXISTS product_work_items(id TEXT PRIMARY KEY,product_id TEXT NOT NULL,kind TEXT NOT NULL,
+            data TEXT NOT NULL,created_at TEXT NOT NULL,author TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS product_work_items_product ON product_work_items(product_id,kind);
+        INSERT OR IGNORE INTO migrations VALUES(8);
+        ''')
+        if not c.execute('SELECT 1 FROM migrations WHERE version=9').fetchone():
+            for table,fields in {'projects':{'target_market':'TEXT NOT NULL DEFAULT ""','plan_start':'TEXT','plan_end':'TEXT'},
+                                 'products':{'target_market':'TEXT NOT NULL DEFAULT ""'},
+                                 'release_versions':{'structure_version':'TEXT NOT NULL DEFAULT ""','release_scope':'TEXT NOT NULL DEFAULT ""',
+                                                     'target_market':'TEXT NOT NULL DEFAULT ""','plan_release_at':'TEXT'}}.items():
+                columns={r['name'] for r in c.execute(f'PRAGMA table_info({table})')}
+                for name,definition in fields.items():
+                    if name not in columns:c.execute(f'ALTER TABLE {table} ADD COLUMN {name} {definition}')
+            c.execute('INSERT INTO migrations VALUES(9)')
+        c.executescript('''
+        CREATE TABLE IF NOT EXISTS knowledge_reviews(id TEXT PRIMARY KEY,source_id TEXT NOT NULL,status TEXT NOT NULL,
+            ai_allowed INTEGER NOT NULL,allowed_roles TEXT NOT NULL,owner TEXT NOT NULL,reason TEXT NOT NULL,
+            reviewer TEXT NOT NULL,created_at TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS knowledge_reviews_source ON knowledge_reviews(source_id);
+        INSERT OR IGNORE INTO migrations VALUES(10);
+        ''')
+        c.executescript('''
+        CREATE TABLE IF NOT EXISTS project_approvers(project_id TEXT NOT NULL,decision TEXT NOT NULL,user_id TEXT NOT NULL,
+            PRIMARY KEY(project_id,decision,user_id));
+        INSERT OR IGNORE INTO migrations VALUES(11);
+        ''')
         c.execute("UPDATE jobs SET status='failed',error='服务重启，任务中断；请重新提交',finished_at=? WHERE status IN ('queued','running')",(now(),))
+        c.execute("UPDATE product_jobs SET status='failed',error='服务重启，任务中断；请重新提交',finished_at=? WHERE status IN ('queued','running')",(now(),))
 
 def add(project,kind,data,author='system',c=None):
     row=dict(id=uid(),project_id=project,kind=kind,data=data,created_at=now(),author=author)
-    def run(conn):conn.execute('INSERT INTO records VALUES(?,?,?,?,?,?)',(row['id'],project,kind,json.dumps(data,ensure_ascii=False),row['created_at'],author))
+    def run(conn):
+        actor_id=job_actor.get()
+        if actor_id and not conn.execute('''SELECT 1 FROM projects p JOIN members m ON m.project_id=p.id
+            JOIN line_grants g ON g.user_id=m.user_id AND g.line=p.product_line
+            LEFT JOIN account_settings a ON a.user_id=m.user_id
+            WHERE p.id=? AND m.user_id=? AND COALESCE(a.active,1)=1''',(project,actor_id)).fetchone():
+            raise ValueError('后台任务的项目或产品线权限已撤销')
+        if actor_id and any(not conn.execute('SELECT 1 FROM account_roles WHERE user_id=? AND role=?',(actor_id,role)).fetchone() for role in job_roles.get()):
+            raise ValueError('后台任务的业务角色权限已撤销')
+        inserted=conn.execute('INSERT INTO records SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM projects WHERE id=?)',
+            (row['id'],project,kind,json.dumps(data,ensure_ascii=False),row['created_at'],author,project))
+        if inserted.rowcount!=1:raise ValueError('项目已删除，无法写入记录')
     if c is not None:run(c)
     else:
         with connect() as conn:run(conn)

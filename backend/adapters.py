@@ -9,7 +9,7 @@ def config():
     return {'search': 'ready' if os.getenv('TAVILY_API_KEY') else 'unconfigured',
             'model':'ready' if all(os.getenv(x) for x in ['MODEL_BASE_URL','MODEL_API_KEY','MODEL_NAME']) else 'unconfigured',
             'model_data_allowed':os.getenv('ALLOW_MODEL_PROJECT_DATA','false')=='true',
-            'sales':'configured_pending_acceptance' if os.getenv('SALES_TOKEN') else 'mock_only',
+            'sales':'configured_pending_acceptance' if any(os.getenv(x) for x in ('SALES_PA_TOKEN','SALES_PBX_TOKEN','SALES_TOKEN')) else 'mock_only',
             'cad':'人工上传与版本评审', 'cad_generation':False, 'cad_chat_editing':False, 'model_training_required':False, 'demo':'explicit_only'}
 
 def public_url(url):
@@ -121,7 +121,7 @@ def model_json(task,context,schema):
     return schema.model_validate_json(content).model_dump()
 
 def needs(feedbacks,baseline,mode,context=None):
-    if mode=='live':return model_json('根据已确认产品基调、Premier 网页事实、项目目标及可用客户反馈，生成待产品经理确认的需求，并分别拆解软件、硬件、接口和联合验收。即使没有客户反馈也要基于基调提出需求草稿，并在描述中明确“待客户验证”；此时 feedback_ids 为空。若有反馈，feedback_ids 只能引用输入中的 id。status 必须 pending，不得把未核实的 Premier 规格当事实。',{'feedbacks':feedbacks,'baseline':baseline,'project_context':context},NeedResult)['needs']
+    if mode=='live':return model_json('根据已确认产品基调、Premier 网页事实、项目目标及可用客户反馈，生成待产品经理确认的需求，并分别拆解软件、硬件、接口和联合验收。迭代项目可参考 inherited_product_context 中的在售反馈、问题和基线版本；这些历史材料是设计参考，不能自动视为新需求已确认。即使没有客户反馈也要基于基调提出需求草稿，并在描述中明确“待客户验证”；此时 feedback_ids 为空。若有反馈，feedback_ids 只能引用输入中的 id。status 必须 pending，不得把未核实的 Premier 规格当事实。',{'feedbacks':feedbacks,'baseline':baseline,'project_context':context},NeedResult)['needs']
     if feedbacks:
         return [dict(title='待确认：'+f['data']['quote'][:36],description='演示规则草稿：'+f['data']['quote'],feedback_ids=[f['id']],status='pending',allocation=dict(software='定义事件优先级、状态转换、配置入口与异常恢复；待软件负责人确认',hardware='核对显示、警示灯、驱动供电与结构安装空间；待硬件负责人确认',interface='草拟事件类型、模式、序列号与故障回执；字段及超时待双方确认',acceptance='正常/断网/掉电场景联合测试；量化阈值、测试条件与责任人待评审')) for f in feedbacks]
     tone=(context or {}).get('product_tone') or {}
@@ -131,5 +131,5 @@ def needs(feedbacks,baseline,mode,context=None):
         ('差异化体验与约束',data.get('differentiation','差异化重点待核实')+'；'+data.get('constraints','项目约束待核实'))]]
 
 def proposals(confirmed,baseline,constraints,mode,context=None):
-    if mode=='live':return model_json('生成两种可比较的功能方案；逐项给出 premier 关系、来源、风险。premier 未知时明确待核实，不声称存在某功能。',{'needs':confirmed,'baseline':baseline,'constraints':constraints,'project_context':context},Proposals)['proposals']
+    if mode=='live':return model_json('生成两种可比较的功能方案；逐项给出 premier 关系、来源、风险。premier 未知时明确待核实，不声称存在某功能。优先检查 company_catalogs 中公司已有产品部件，按新产品需求、功能与明确记载的规格性能推荐可复用部件。component_recommendations 必须引用输入中的 catalog_id、product_index、component_index、feature_index；仅把有证据的部件列为候选，规格未覆盖或不匹配时 fit=gap 并写明差距；没有合适部件时保持空列表，不编造型号或性能。',{'needs':confirmed,'baseline':baseline,'constraints':constraints,'project_context':context},Proposals)['proposals']
     return [dict(name=n,features=[dict(name=r['data']['title'],need_ids=[r['id']],relationship='新增',premier_behavior='待核实，基准未证明具备此能力',our_behavior=behavior,rationale='关联客户反馈与已确认需求；演示建议待产品/工程确认',risks='需评估供电、结构空间、成本及联合验收阈值') for r in confirmed]) for n,behavior in [('方案 A · 最小改动','以可配置单组警示模块满足需求'),('方案 B · 场景增强','双灯带独立控制，提升不同观察方向可见性')]]

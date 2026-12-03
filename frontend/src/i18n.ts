@@ -74,7 +74,10 @@ async function flushContent(): Promise<void> {
   if (!keys.length) return;
   translationBusy = true;
   try {
-    const response = await fetch('/api/projects/' + encodeURIComponent(project) + '/translate', {
+    const endpoint = project.startsWith('product:')
+      ? '/api/products/' + encodeURIComponent(project.slice(8)) + '/translate'
+      : '/api/projects/' + encodeURIComponent(project) + '/translate';
+    const response = await fetch(endpoint, {
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({texts: keys.map(key => key.slice(project.length + 1))})
     });

@@ -2,11 +2,12 @@
 import io
 import zipfile
 from docx import Document
+from pypdf import PdfReader
 from . import db
 
 CAD_EXTENSIONS={'.step','.stp','.iges','.igs','.stl','.dwg','.dxf','.sldprt','.sldasm','.fcstd','.3dm','.ipt','.iam','.prt','.asm'}
 PREVIEW_MIMES={'.pdf':'application/pdf','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.svg':'image/svg+xml','.txt':'text/plain','.md':'text/plain','.json':'application/json'}
-UPLOAD_EXTENSIONS=CAD_EXTENSIONS|set(PREVIEW_MIMES)|{'.docx'}
+UPLOAD_EXTENSIONS=CAD_EXTENSIONS|set(PREVIEW_MIMES)|{'.docx','.log','.csv','.xlsx','.bin','.hex','.zip'}
 
 def mime_for(ext):return PREVIEW_MIMES.get(ext,'application/octet-stream')
 
@@ -27,6 +28,15 @@ def extract_text(ext,blob):
             lines=[p.text for p in d.paragraphs]+[' | '.join(c.text for c in r.cells) for t in d.tables for r in t.rows]
             return '\n'.join(lines).strip()[:60000] or None
         except (zipfile.BadZipFile,KeyError):raise ValueError('无效 DOCX 文件')
+    if ext=='.pdf':
+        try:
+            reader=PdfReader(io.BytesIO(blob))
+            if reader.is_encrypted:return None
+            if len(reader.pages)>120:raise ValueError('PDF 页数超过 120 页限制')
+            content='\n'.join(page.extract_text() or '' for page in reader.pages).strip()
+            return content[:60000] or None
+        except ValueError:raise
+        except Exception:raise ValueError('无法读取 PDF 正文；扫描件请上传可提取文字的版本')
     return None
 
 def validate_links(pid,meta):

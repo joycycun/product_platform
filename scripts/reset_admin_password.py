@@ -26,6 +26,6 @@ if __name__=='__main__':
         password=getpass.getpass('输入管理员新密码（至少 8 位）：')
         if password!=getpass.getpass('再次输入新密码：'):raise ValueError('两次密码不一致，未修改')
         reset(password)
-        print('管理员密码已更新，请使用新密码重新登录。')
+        print('管理员密码已更新，请使用新密码重新登录。若要重启后继续使用，请同步修改 .env 中的 BOOTSTRAP_PASSWORD。')
     except (ValueError,EOFError,KeyboardInterrupt) as exc:
         print(str(exc) or '已取消，未修改',file=sys.stderr);sys.exit(1)
