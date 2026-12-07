@@ -25,6 +25,8 @@ docker compose down
 
 `down` 不删除宿主 `data`；备份时先停服务，再复制完整 `data` 目录（数据库及文件）。容器访问宿主模型服务时，MODEL_BASE_URL 使用 `http://host.docker.internal:端口/...`（Docker Desktop）。
 
+仓库附带当前后台测试数据包（数据库及上传附件），新机器可按 [测试数据导入说明](fixtures/README.md) 恢复项目、产品和知识目录。数据包已清除登录会话与原密码，管理员密码由新机器 `.env` 设置。
+
 ## 本地 Python 启动（备选）
 
 需要 Python 3.12、Node.js 20+。首次安装：
