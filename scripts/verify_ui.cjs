@@ -24,7 +24,7 @@ const {chromium}=require('../frontend/node_modules/playwright');
    '测试计划':['测试','测试计划'],'发布准备':['发布准备','发布计划与资料'],
    '已知问题':['在售产品','已知问题'],
    'Design files and reviews':['Engineering development','Design files and reviews'],
-   'Product archives':['Product center','Product archives']
+   'Product archives':['Product center','Product archive']
  };
  const nav=async(name)=>{const route=routes[name];if(!route)throw Error('Unknown UI route '+name);await page.locator('nav button').filter({hasText:route[0]}).click();if(route[1])await page.locator('.subnav').getByRole('button',{name:route[1],exact:true}).click()};
  try{
@@ -80,15 +80,27 @@ const {chromium}=require('../frontend/node_modules/playwright');
  await testingStage.getByRole('button',{name:'进入对应工作区'}).click();
  await page.locator('.subnav').getByRole('button',{name:'测试结果'}).waitFor();
  await nav('公司产品知识库');
- for(const [name,value] of [['资料标题','公司已有警示模块'],['来源对象编号','ui-module'],['资料原文','已验证基础广播控制能力，尺寸与电气参数仍需核实。']])await page.getByLabel(name,{exact:true}).fill(value);
- await page.getByRole('button',{name:'存入公司产品库',exact:true}).click();
- await page.getByRole('heading',{name:'公司已有警示模块',exact:true}).last().waitFor();
+ await page.locator('.directory-create>summary').getByText('登记产品型号',{exact:true}).click();
+ await page.getByLabel('产品名称',{exact:true}).fill('公司已有警示模块');
+ await page.getByLabel('产品型号',{exact:true}).fill('UI-MODULE-1');
+ await page.getByLabel('产品摘要',{exact:true}).fill('广播警示用途，具体规格待核对。');
+ await page.getByRole('button',{name:'保存产品型号'}).click();
+ await page.getByRole('heading',{name:/公司已有警示模块/}).last().waitFor();
+ await page.getByText('新增或补充部件').click();
+ await page.getByLabel('部件名称',{exact:true}).fill('警示灯');
+ await page.getByLabel('部件型号',{exact:true}).fill('LED-1');
+ await page.getByRole('button',{name:'保存部件'}).click();
+ await page.getByRole('button',{name:/警示灯/}).waitFor();
  await page.locator('.subnav').getByRole('button',{name:'可复用部件'}).click();
- await page.getByRole('heading',{name:'现有产品目录'}).waitFor();
+ await page.getByRole('heading',{name:'产品型号目录'}).waitFor();
  await page.locator('.subnav').getByRole('button',{name:'文件来源与核对状态'}).click();
- await page.getByRole('heading',{name:'来源与核对状态'}).waitFor();
+ await page.getByRole('heading',{name:'产品型号目录'}).waitFor();
  await page.locator('.subnav').getByRole('button',{name:'授权资料检索'}).click();
  await page.getByLabel('公司知识搜索').waitFor();
+ await page.getByLabel('界面语言').selectOption('en');
+ let knowledgeChinese=[];for(let attempt=0;attempt<40;attempt++){knowledgeChinese=await archiveChinese();if(!knowledgeChinese.length)break;await page.waitForTimeout(250)}
+ if(knowledgeChinese.length)throw Error('English knowledge search still has Chinese: '+knowledgeChinese.join(' | '));
+ await page.getByLabel('Interface language').selectOption('zh');
  const comp=await post(root+'/competitors',{brand:'演示品牌',model:'演示型号'});
  await page.reload();await page.locator('aside select').selectOption(pid);await nav('竞品研究');
  await page.getByLabel('生成模式').selectOption('demo');
@@ -124,13 +136,13 @@ const {chromium}=require('../frontend/node_modules/playwright');
  await page.reload();await page.locator('aside select').selectOption(pid);await page.getByLabel('生成模式').selectOption('demo');await nav('需求与拆解');
  await page.getByRole('button',{name:'全部需求已确认，前往功能方案'}).click();
  await page.locator('.subnav').getByRole('button',{name:'功能方案'}).waitFor();
- await page.getByRole('button',{name:'一键生成功能方案'}).click();
+ await page.getByRole('button',{name:'生成完整功能方案'}).click();
  let proposalJob;
- for(let i=0;i<30;i++){const state=await (await page.request.get(base+'/api'+root)).json();proposalJob=state.jobs.find(j=>j.kind==='生成候选功能方案');if(proposalJob)break;await page.waitForTimeout(100)}
+ for(let i=0;i<30;i++){const state=await (await page.request.get(base+'/api'+root)).json();proposalJob=state.jobs.find(j=>j.kind==='生成完整功能方案');if(proposalJob)break;await page.waitForTimeout(100)}
  if(!proposalJob)throw Error('Proposal action did not schedule a job');
  const plan=(await job({job_id:proposalJob.id}))[0];
- await page.locator('.proposal-card').first().waitFor();
- if(await page.locator('.proposal-card').first().evaluate(el=>el.open))throw Error('Proposals should start collapsed');
+ await page.locator('.proposal-document-card .markdown-document').waitFor();
+ if(!(await page.locator('.proposal-document-card .markdown-document').innerText()).includes('完整产品功能方案'))throw Error('Complete proposal document was not rendered');
  await post(root+'/reviews',{target_id:plan.id,discipline:'产品',conclusion:'通过',comment:'浏览器合成资料验收'});
  const selected=await post(root+'/proposals/'+plan.id+'/select',{});
  const candidate=await job(selected.next_job);
@@ -172,9 +184,8 @@ const {chromium}=require('../frontend/node_modules/playwright');
  for(let i=0;i<await page.locator('nav button').count();i++){
    await page.locator('nav button').nth(i).click();
    const remaining=()=>{const walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT),found=[];let node;while((node=walker.nextNode())){const el=node.parentElement;if(!el||el.closest('textarea,script,style,code,[data-no-translate]'))continue;let hidden=false;for(let parent=el;parent;parent=parent.parentElement){if(parent.tagName==='DETAILS'&&!parent.open&&!parent.querySelector(':scope > summary')?.contains(el)){hidden=true;break}}if(hidden)continue;if((el.getClientRects().length||el.tagName==='OPTION')&&/[\u3400-\u9fff]/.test(node.nodeValue||''))found.push(node.nodeValue?.trim())}return found};
-   let bad=[];for(let attempt=0;attempt<40;attempt++){bad=await page.evaluate(remaining);if(!bad.length)break;await page.waitForTimeout(250)}
+   let bad=[],untranslated=[];for(let attempt=0;attempt<40;attempt++){bad=await page.evaluate(remaining);untranslated=(await page.locator('button:visible,h1:visible,legend:visible').allTextContents()).filter(x=>/[\u3400-\u9fff]/.test(x));if(!bad.length&&!untranslated.length)break;await page.waitForTimeout(250)}
    if(bad.length)throw Error('English interface still has Chinese text on menu '+i+': '+bad.join(' | '));
-   const untranslated=(await page.locator('button:visible,h1:visible,legend:visible').allTextContents()).filter(x=>/[\u3400-\u9fff]/.test(x));
    if(untranslated.length)throw Error('English interface still has Chinese controls on menu '+i+': '+untranslated.join(' | '));
  }
  await nav('Design files and reviews');

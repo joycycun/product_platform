@@ -41,7 +41,7 @@ def affected_references(source_id,u):
     result=[]
     for row in rows:
         data=json.loads(row['data'])
-        cited=source_id in (data.get('source_record_id'),data.get('catalog_id'),data.get('source_id'),data.get('source_file_id'))
+        cited=source_id in (data.get('source_record_id'),data.get('catalog_id'),data.get('source_id'),data.get('source_file_id'),data.get('document_id'))
         cited=cited or source_id in data.get('source_ids',[])
         if cited:
             result.append({'record_id':row['id'],'project_id':row['project_id'],'project_name':row['project_name'],
@@ -53,12 +53,19 @@ def register(app,user,access,product_access):
         with db.connect() as c:
             project=c.execute("SELECT project_id,kind FROM records WHERE id=? AND kind IN ('knowledge','product_catalog')",(source_id,)).fetchone()
             product=c.execute('SELECT product_id FROM product_catalogs WHERE id=?',(source_id,)).fetchone()
+            document=c.execute('SELECT scope_type,scope_id FROM company_documents WHERE id=?',(source_id,)).fetchone()
         if project:
             access(project['project_id'],u)
             return {'project_id':project['project_id'],'kind':project['kind']}
         if product:
             product_access(product['product_id'],u)
             return {'product_id':product['product_id'],'kind':'product_catalog'}
+        if document:
+            if document['scope_type']=='project':
+                access(document['scope_id'],u)
+                return {'project_id':document['scope_id'],'kind':'company_document'}
+            product_access(document['scope_id'],u)
+            return {'product_id':document['scope_id'],'kind':'company_document'}
         raise HTTPException(404,'资料版本不存在或无权访问')
 
     @app.get('/api/knowledge/{source_id}/controls')

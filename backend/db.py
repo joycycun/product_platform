@@ -113,6 +113,26 @@ def init():
             PRIMARY KEY(project_id,decision,user_id));
         INSERT OR IGNORE INTO migrations VALUES(11);
         ''')
+        c.executescript('''
+        CREATE TABLE IF NOT EXISTS company_models(id TEXT PRIMARY KEY,line TEXT NOT NULL,model_key TEXT NOT NULL,
+            name TEXT NOT NULL,model TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(line,model_key));
+        CREATE TABLE IF NOT EXISTS company_notes(id TEXT PRIMARY KEY,model_id TEXT NOT NULL,component_id TEXT,
+            scope_type TEXT NOT NULL,scope_id TEXT NOT NULL,summary TEXT NOT NULL,created_at TEXT NOT NULL,author TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS company_components(id TEXT PRIMARY KEY,model_id TEXT NOT NULL,scope_type TEXT NOT NULL,
+            scope_id TEXT NOT NULL,name TEXT NOT NULL,model TEXT NOT NULL,info TEXT NOT NULL,created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS company_documents(id TEXT PRIMARY KEY,model_id TEXT NOT NULL,component_id TEXT,
+            scope_type TEXT NOT NULL,scope_id TEXT NOT NULL,source_type TEXT NOT NULL,source_id TEXT NOT NULL,
+            title TEXT NOT NULL,version TEXT NOT NULL,filename TEXT NOT NULL,path TEXT NOT NULL,mime TEXT NOT NULL,
+            previous_id TEXT NOT NULL,created_at TEXT NOT NULL,author TEXT NOT NULL,UNIQUE(model_id,source_type,source_id));
+        CREATE TABLE IF NOT EXISTS company_facts(id TEXT PRIMARY KEY,document_id TEXT NOT NULL,component_id TEXT,
+            kind TEXT NOT NULL,name TEXT NOT NULL,value TEXT NOT NULL,quote TEXT NOT NULL,page INTEGER,
+            status TEXT NOT NULL,reviewed_by TEXT NOT NULL,created_at TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS company_documents_model ON company_documents(model_id);
+        CREATE INDEX IF NOT EXISTS company_facts_document ON company_facts(document_id);
+        INSERT OR IGNORE INTO migrations VALUES(12);
+        ''')
+        from . import company_directory
+        company_directory.sync_legacy(c)
         c.execute("UPDATE jobs SET status='failed',error='服务重启，任务中断；请重新提交',finished_at=? WHERE status IN ('queued','running')",(now(),))
         c.execute("UPDATE product_jobs SET status='failed',error='服务重启，任务中断；请重新提交',finished_at=? WHERE status IN ('queued','running')",(now(),))
 

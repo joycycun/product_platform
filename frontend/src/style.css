@@ -174,8 +174,8 @@ nav button.active {
 }
 
 nav span {
-  font: size 14px;
-  argin-right: 13px;
+  font-size: 14px;
+  margin-right: 13px;
   opacity: .65
 }
 
@@ -547,6 +547,113 @@ nav::-webkit-scrollbar {
 
 .record-content {
   line-height: 1.7
+}
+
+.markdown-document {
+  max-width: 920px;
+  color: #243b3c;
+  line-height: 1.8;
+  overflow-wrap: anywhere
+}
+
+.markdown-document h2,
+.markdown-document h3,
+.markdown-document h4 {
+  color: #174d49;
+  margin: 26px 0 10px
+}
+
+.markdown-document h2 {
+  font-size: 22px;
+  border-bottom: 1px solid #dce8e1;
+  padding-bottom: 8px
+}
+
+.markdown-document h3 { font-size: 17px }
+.markdown-document h4 { font-size: 15px }
+.markdown-document p { margin: 8px 0 }
+.markdown-bullet { display: flex; gap: 8px; margin: 4px 0 4px 18px }
+.markdown-bullet span { min-width: 0 }
+
+.proposal-document-card {
+  margin: 22px 0;
+  padding: clamp(18px, 3vw, 36px);
+  background: #fff;
+  border: 1px solid #dce8e1;
+  border-radius: 14px;
+  box-shadow: 0 12px 28px rgba(27, 64, 57, .05)
+}
+
+.proposal-document-heading {
+  display: flex;
+  justify-content: space-between;
+  gap: 18px;
+  align-items: start;
+  border-bottom: 1px solid #dce8e1;
+  margin-bottom: 22px;
+  padding-bottom: 18px
+}
+
+.proposal-document-heading h2 { margin: 10px 0 4px }
+.proposal-document-heading p { margin: 0; color: #6d8586 }
+.proposal-actions { display: grid; gap: 10px; margin: 24px 0 }
+.proposal-actions details,
+.proposal-history { padding: 12px 16px; border: 1px solid #dce8e1; border-radius: 8px }
+.proposal-history details { margin: 12px 0; padding: 10px 16px; border-left: 3px solid #91b9ac }
+.proposal-review { padding: 10px 14px; background: #f5f8f5; border-radius: 6px }
+.company-directory { display: grid; gap: 20px }
+.directory-top { display: flex; justify-content: space-between; align-items: start; gap: 20px }
+.directory-top h2 { margin: 5px 0 6px; font-size: 27px }
+.directory-top p { margin: 0; color: #657d7c }
+.directory-top button { display: inline-flex; align-items: center; gap: 7px }
+.directory-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 16px }
+.directory-toolbar label { display: flex; align-items: center; gap: 9px; width: min(460px,100%); border: 1px solid #d9e6df; border-radius: 9px; padding: 0 13px; background: white }
+.directory-toolbar input { border: 0; box-shadow: none; width: 100%; margin: 0 }
+.directory-toolbar span { color: #65807c; white-space: nowrap }
+.directory-grid { display: grid; grid-template-columns: repeat(auto-fill,minmax(255px,1fr)); gap: 15px }
+.directory-model-card { display: flex; flex-direction: column; text-align: left; align-items: stretch; gap: 14px; min-height: 210px; padding: 20px; background: white; border: 1px solid #dce8e1; border-radius: 13px; color: #26433e; box-shadow: 0 8px 20px rgba(23,73,65,.045); cursor: pointer }
+.directory-model-card:hover,.directory-part-row:hover { border-color: #69a290; transform: translateY(-2px) }
+.directory-model-icon { display: grid; place-items: center; flex: none; width: 40px; height: 40px; border-radius: 11px; background: #edf6f1; color: #276754 }
+.directory-model-main { display: grid; gap: 4px; flex: 1 }
+.directory-model-main small { font-weight: 700; letter-spacing: .07em; color: #33806b }
+.directory-model-main strong { font-size: 18px }
+.directory-model-main>span { color: #6d8180; line-height: 1.5; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2 }
+.directory-model-foot { display: flex; gap: 10px; flex-wrap: wrap; border-top: 1px solid #edf1ec; padding-top: 12px; font-size: 12px; color: #627c77 }
+.directory-empty { text-align: center; padding: 55px; color: #65807c; background: white; border: 1px dashed #c9d9cf; border-radius: 13px }
+.directory-hero { padding: 24px 27px; color: #234b42; background: linear-gradient(120deg,#e9f4ec,#f5f8f3); border: 1px solid #dbeade; border-radius: 13px }
+.directory-hero h2 { margin: 10px 0; font-size: 29px }
+.directory-hero h2 small { color: #4e7668; font-size: 18px }
+.directory-hero p { margin: 0; max-width: 780px; line-height: 1.6 }
+.directory-metrics { display: flex; gap: 28px; margin-top: 20px; color: #557669 }
+.directory-metrics b { font-size: 20px; color: #225b4c }
+.directory-columns { display: grid; grid-template-columns: minmax(240px,.75fr) minmax(350px,1.25fr); gap: 20px; align-items: start }
+.directory-columns>div { min-width: 0 }
+.directory-part-row { display: flex; width: 100%; align-items: center; gap: 11px; text-align: left; padding: 13px; margin-bottom: 9px; background: white; border: 1px solid #dce8e1; border-radius: 10px; color: #234b42; cursor: pointer }
+.directory-part-row>span:nth-child(2) { display: grid; flex: 1; gap: 3px; min-width: 0 }
+.directory-part-row small { color: #718780; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.directory-part-row>span:last-child { white-space: nowrap; font-size: 12px; color: #367662 }
+.directory-create,.directory-upload { padding: 15px 18px; background: white; border: 1px solid #dce8e1; border-radius: 10px }
+.directory-create summary,.directory-upload summary { display: flex; align-items: center; gap: 9px; cursor: pointer; font-weight: 700; color: #285d50 }
+.directory-create form,.directory-upload form { margin-top: 16px }
+.directory-document { padding: 18px; margin-bottom: 15px; border: 1px solid #dce8e1; border-radius: 11px; background: white }
+.directory-document-head { display: flex; gap: 10px; align-items: start; color: #286455 }
+.directory-document-head>div { display: grid; gap: 3px; flex: 1 }
+.directory-document-head small { color: #72847e }
+.directory-document .toolbar { margin: 12px 0; flex-wrap: wrap }
+.directory-control { padding: 10px 12px; border-radius: 7px; background: #f7faf6 }
+.directory-control p { margin: 0 0 7px }
+.directory-facts { margin-top: 18px }
+.directory-fact { padding: 13px 0; border-top: 1px solid #e8efeb }
+.directory-fact>div:first-child { display: flex; gap: 8px; align-items: center; flex-wrap: wrap }
+.directory-fact p { margin: 8px 0; color: #415c56 }
+.directory-fact small { color: #718780 }
+@media (max-width: 850px) { .directory-columns { grid-template-columns: 1fr } }
+.pipeline-update { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 14px 18px; margin: 12px 0; border: 1px solid #dfcda9; border-radius: 10px; background: #fffaf0 }
+.pipeline-update p { margin: 4px 0 0 }
+
+@media (max-width: 700px) {
+  .proposal-document-heading,
+  .pipeline-update { flex-direction: column; align-items: stretch }
 }
 
 .record-content blockquote {

@@ -9,7 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 from docx import Document
 from . import db, schemas as s, adapters
-from . import file_assets, accounts, catalog, lifecycle, work_items, knowledge_control
+from . import file_assets, accounts, catalog, lifecycle, work_items, knowledge_control, company_directory
 
 pool=ThreadPoolExecutor(max_workers=3)
 
@@ -143,8 +143,23 @@ def confirmed_tone(pid):
 
 def check_plan(pid,plan):
     tone=confirmed_tone(pid)
+    if any(r['data'].get('supersedes')==plan['id'] for r in db.rows(pid,'proposal')):
+        raise ValueError('完整功能方案已有修订版本，请评审并选择最新版本')
     if plan['data']['baseline_id']!=tone['data']['baseline_id'] or plan['data'].get('tone_id')!=tone['id']:
         raise ValueError('方案未关联当前 premier 和产品基调，请重新评审方案')
+    needs=[n for n in current_needs(pid) if n['data'].get('tone_id')==tone['id']]
+    if not needs or any(n['data'].get('status')=='pending' for n in needs):
+        raise ValueError('需求与拆解已变化，请先处理并确认当前需求')
+    confirmed={n['id'] for n in needs if n['data'].get('status')=='confirmed'}
+    covered={nid for feature in plan['data'].get('features',[]) for nid in feature.get('need_ids',[])}
+    if not confirmed or covered!=confirmed or set(plan['data'].get('need_ids',covered))!=confirmed:
+        raise ValueError('功能方案未覆盖当前全部已确认需求，请重新生成完整方案并评审')
+    feedbacks=db.rows(pid,'feedback');feedback_ids={row['id'] for row in feedbacks}
+    processed={fid for need in needs for fid in need['data'].get('feedback_ids',[])}
+    if feedback_ids-processed:raise ValueError('有新增反馈尚未进入需求与拆解，请先处理反馈')
+    snapshot=plan['data'].get('feedback_ids')
+    if snapshot is not None and set(snapshot)!=feedback_ids or snapshot is None and any(row['created_at']>plan['created_at'] for row in feedbacks):
+        raise ValueError('方案生成后收到新反馈，请更新需求与完整功能方案')
     return tone
 
 TRACE_KEYS=('baseline_id','tone_id','proposal_id','need_ids','knowledge_ids')
@@ -168,7 +183,16 @@ def agent_context(pid,u):
             inherited['work_items']=[{'id':r['id'],'kind':r['kind'],'data':json.loads(r['data']),'created_at':r['created_at']} for r in work if r['id'] not in replaced][:20]
     latest_uploads={r['data'].get('asset_id',r['id']):r['id'] for r in records if r['kind']=='upload'}
     for r in reversed(records):
-        if r['kind']=='reference':
+        if r['kind']=='company_reference':
+            data=r['data'];did=data['document_id']
+            with db.connect() as c:
+                doc=c.execute('SELECT * FROM company_documents WHERE id=?',(did,)).fetchone()
+                facts=[dict(f) for f in c.execute("SELECT kind,name,value,quote,page FROM company_facts WHERE document_id=? AND status='verified'",(did,))]
+            if not doc or not knowledge_control.ai_permitted(did,u['roles']) or not facts:continue
+            if not company_directory.visible_scope(doc['scope_type'],doc['scope_id'],u,access,product_access):continue
+            r=r|{'source':{'id':did,'kind':'company_document','data':{'title':doc['title'],
+                'source_version':doc['version'],'product_model':data['product_model'],'facts':facts}}}
+        elif r['kind']=='reference':
             data=r['data']
             try:
                 access(data['source_project_id'],u)
@@ -195,6 +219,7 @@ def agent_context(pid,u):
             'scope':'当前项目、授权产品的在售记录及仍有权限的显式引用；历史材料不等于当前已确认事实'}
 
 def authorized_catalogs(u,for_ai=False):
+    if for_ai:return company_directory.authorized_catalogs(u,access,product_access)
     line=require_line(u)
     with db.connect() as c:
         rows=c.execute("SELECT r.* FROM records r JOIN projects p ON p.id=r.project_id JOIN members m ON m.project_id=r.project_id LEFT JOIN record_archives a ON a.record_id=r.id WHERE m.user_id=? AND p.product_line=? AND r.kind='product_catalog' AND a.record_id IS NULL ORDER BY r.rowid DESC",(u['id'],line)).fetchall()
@@ -375,7 +400,7 @@ def delete_project(pid:str,u=Depends(user)):
             if membership['role']!='owner':raise HTTPException(403,'仅项目负责人可删除整个项目')
             if c.execute("SELECT 1 FROM release_versions WHERE project_id=? AND kind='formal'",(pid,)).fetchone():
                 raise HTTPException(409,'项目已有正式发布版本；发布快照及其依据需保留，不能删除该项目')
-            file_rows=c.execute('SELECT path FROM files WHERE project_id=?',(pid,)).fetchall()
+            file_rows=c.execute('SELECT path FROM files WHERE project_id=? UNION SELECT path FROM company_documents WHERE scope_type=? AND scope_id=? AND path<>? ',(pid,'project',pid,'')).fetchall()
             for row in file_rows:
                 stored=Path(row['path'])
                 candidate=(db.ROOT/stored) if not stored.is_absolute() else stored
@@ -388,9 +413,22 @@ def delete_project(pid:str,u=Depends(user)):
                 os.replace(resolved,destination);moved.append((resolved,destination))
             reference_ids=[r['id'] for r in c.execute("SELECT id,data FROM records WHERE kind='reference' AND project_id<>?",(pid,))
                            if json.loads(r['data']).get('source_project_id')==pid]
+            document_ids={r['id'] for r in c.execute("SELECT id FROM company_documents WHERE scope_type='project' AND scope_id=?",(pid,))}
+            reference_ids += [r['id'] for r in c.execute("SELECT id,data FROM records WHERE kind='company_reference' AND project_id<>?",(pid,))
+                              if json.loads(r['data']).get('document_id') in document_ids]
             for rid in reference_ids:
                 c.execute('DELETE FROM record_archives WHERE record_id=?',(rid,))
                 c.execute('DELETE FROM records WHERE id=?',(rid,))
+            for did in document_ids:
+                c.execute('DELETE FROM company_facts WHERE document_id=?',(did,))
+                c.execute('DELETE FROM knowledge_reviews WHERE source_id=?',(did,))
+            c.execute("DELETE FROM company_documents WHERE scope_type='project' AND scope_id=?",(pid,))
+            c.execute("DELETE FROM company_notes WHERE scope_type='project' AND scope_id=?",(pid,))
+            c.execute("DELETE FROM company_components WHERE scope_type='project' AND scope_id=?",(pid,))
+            c.execute('''DELETE FROM company_models WHERE id NOT IN (SELECT model_id FROM company_documents)
+                AND id NOT IN (SELECT model_id FROM company_notes) AND id NOT IN (SELECT model_id FROM company_components)
+                AND NOT EXISTS(SELECT 1 FROM products p WHERE p.line=company_models.line AND
+                    lower(replace(p.model,' ',''))=company_models.model_key)''')
             for table in ('jobs','events','matches','files','record_archives','records','members','project_role_grants','stage_events','translation_cache','project_approvers'):
                 c.execute(f'DELETE FROM {table} WHERE project_id=?',(pid,))
             c.execute('DELETE FROM projects WHERE id=?',(pid,))
@@ -764,12 +802,23 @@ def gen_needs(pid:str,b:s.Generation,u=Depends(user)):
 @app.post('/api/projects/{pid}/needs/ensure')
 def ensure_needs(pid:str,u=Depends(user)):
     access(pid,u,roles=['owner','product']);tone=confirmed_tone(pid)
-    if any(n['data'].get('tone_id')==tone['id'] for n in current_needs(pid)):
-        return {'status':'ready'}
+    current=[n for n in current_needs(pid) if n['data'].get('tone_id')==tone['id']]
+    feedbacks=db.rows(pid,'feedback');processed={fid for n in current for fid in n['data'].get('feedback_ids',[])}
+    missing=[f for f in feedbacks if f['id'] not in processed]
+    if current and not missing:return {'status':'ready'}
     with db.connect() as c:
         jobs=c.execute("SELECT id,input FROM jobs WHERE project_id=? AND kind='需求提取与软硬件拆解' AND status IN ('queued','running') ORDER BY rowid DESC",(pid,)).fetchall()
+    covered_by_jobs=set();tone_job_id=''
     for job in jobs:
-        if json.loads(job['input']).get('tone_id')==tone['id']:return {'job_id':job['id'],'status':'running'}
+        data=json.loads(job['input'])
+        if data.get('tone_id')==tone['id']:
+            if not tone_job_id:tone_job_id=job['id']
+            covered_by_jobs.update(data.get('feedback_ids',[]))
+            if not missing:return {'job_id':job['id'],'status':'running'}
+    if missing:
+        uncovered=[f for f in missing if f['id'] not in covered_by_jobs]
+        if not uncovered:return {'job_id':tone_job_id,'status':'running'}
+        return generate_needs(pid,s.Generation(mode=tone['data'].get('generation_mode','live')),u,uncovered)
     with db.connect() as c:
         archived=c.execute("SELECT r.data FROM records r JOIN record_archives a ON a.record_id=r.id WHERE r.project_id=? AND r.kind='need'",(pid,)).fetchall()
     if any(json.loads(row['data']).get('tone_id')==tone['id'] for row in archived):
@@ -784,6 +833,8 @@ def generate_needs(pid,b,u,fs):
         for n in result:
             if any(rid not in allowed_feedback for rid in n['feedback_ids']):raise ValueError('需求引用了不在本次输入范围内的反馈')
             n.update(status='pending',baseline_id=base['id'],tone_id=tone['id'],knowledge_ids=[r['id'] for r in context['records']],provenance='model' if b.mode=='live' else 'demo')
+        if allowed_feedback-{fid for n in result for fid in n['feedback_ids']}:
+            raise ValueError('AI 未覆盖本次新增反馈，请重新生成需求或手动关联反馈')
         return [db.add(pid,'need',n,u['name']) for n in result]
     return submit(pid,'需求提取与软硬件拆解',{'mode':b.mode,'baseline_id':base['id'],'tone_id':tone['id'],'knowledge_ids':[r['id'] for r in context['records']],'feedback_ids':[f['id'] for f in fs]},run,u['id'],u['roles'])
 @app.post('/api/projects/{pid}/needs')
@@ -836,13 +887,16 @@ def gen_proposals(pid:str,b:s.Generation,u=Depends(user)):
     if any(n['data']['status']=='pending' for n in current):raise ValueError('请先逐项确认、暂缓或不采用当前需求')
     ns=[n for n in current if n['data']['status']=='confirmed']
     if not ns:raise ValueError('至少确认一项需求后才能生成功能方案')
+    feedback_ids={f['id'] for f in db.rows(pid,'feedback')}
+    processed={fid for n in current for fid in n['data'].get('feedback_ids',[])}
+    if feedback_ids-processed:raise ValueError('新增反馈尚未进入需求与拆解，请先处理反馈')
     if any(n['data']['baseline_id']!=base['id'] for n in ns):raise ValueError('已确认需求引用旧基准，请基于新基准重新提取和确认需求')
     catalogs=authorized_catalogs(u,for_ai=True)
-    generation_key=hashlib.sha256(json.dumps({'baseline_id':base['id'],'tone_id':tone['id'],'need_ids':sorted(n['id'] for n in ns),'catalog_ids':sorted(r['id'] for r in catalogs),'mode':b.mode},sort_keys=True).encode()).hexdigest()
+    generation_key=hashlib.sha256(json.dumps({'format':'full_document_v1','baseline_id':base['id'],'tone_id':tone['id'],'need_ids':sorted(n['id'] for n in ns),'feedback_ids':sorted(feedback_ids),'catalog_ids':sorted(r['id'] for r in catalogs),'mode':b.mode},sort_keys=True).encode()).hexdigest()
     existing=[p for p in db.rows(pid,'proposal') if p['data'].get('generation_key')==generation_key and not any(r['data'].get('supersedes')==p['id'] for r in db.rows(pid,'proposal'))]
     if existing:return {'status':'ready','proposals':existing}
     with db.connect() as c:
-        pending=c.execute("SELECT id,input FROM jobs WHERE project_id=? AND kind='生成候选功能方案' AND status IN ('queued','running') ORDER BY rowid DESC",(pid,)).fetchall()
+        pending=c.execute("SELECT id,input FROM jobs WHERE project_id=? AND kind='生成完整功能方案' AND status IN ('queued','running') ORDER BY rowid DESC",(pid,)).fetchall()
     for item in pending:
         if json.loads(item['input']).get('generation_key')==generation_key:return {'job_id':item['id'],'status':'running'}
     requirement_text=' '.join([project(pid)['direction']]+[n['data']['title']+' '+n['data']['description']+' '+n['data']['allocation']['hardware'] for n in ns])
@@ -850,25 +904,25 @@ def gen_proposals(pid:str,b:s.Generation,u=Depends(user)):
     def run():
         result=s.Proposals(proposals=adapters.proposals(ns,base,project(pid)['constraints'],b.mode,context)).model_dump()['proposals']
         allowed={n['id'] for n in ns}
-        unique=[];fingerprints=[]
-        for p in result:
-            if any(not set(f['need_ids'])<=allowed for f in p['features']):raise ValueError('方案引用了未确认或不存在的需求')
-            signature=tuple(sorted((tuple(sorted(f['need_ids'])),f['relationship']) for f in p['features']))
-            behavior='|'.join(sorted(re.sub(r'[\W_]+','',f['our_behavior']).casefold() for f in p['features']))
-            specifications=tuple(sorted(re.findall(r'\d+(?:\.\d+)?',behavior)))
-            parts=tuple(sorted((r['catalog_id'],r['product_index'],r['component_index'],r['feature_index']) for r in p.get('component_recommendations',[])))
-            if any(signature==old_signature and specifications==old_specs and parts==old_parts and difflib.SequenceMatcher(None,behavior,old_behavior).ratio()>=0.92 for old_signature,old_specs,old_parts,old_behavior in fingerprints):continue
-            fingerprints.append((signature,specifications,parts,behavior))
-            p['component_recommendations']=catalog.validated_recommendations(p,catalogs)
-            p.update(baseline_id=base['id'],tone_id=tone['id'],need_ids=sorted(n['id'] for n in ns),generation_key=generation_key,knowledge_ids=[r['id'] for r in context['records']],catalog_ids=sorted({rec['catalog_id'] for rec in p['component_recommendations']}),provenance='model' if b.mode=='live' else 'demo',status='pending')
-            unique.append(p)
-        return [db.add(pid,'proposal',p,u['name']) for p in unique]
-    return submit(pid,'生成候选功能方案',{'mode':b.mode,'baseline_id':base['id'],'tone_id':tone['id'],'catalog_ids':[r['id'] for r in catalogs],'need_ids':[n['id'] for n in ns],'generation_key':generation_key},run,u['id'],u['roles'])
+        p=result[0]
+        if len(p['document'].strip())<100:raise ValueError('AI 未返回完整功能方案文档，请重新生成')
+        if any(n['data']['title'] not in p['document'] for n in ns):
+            raise ValueError('完整功能方案文档须逐项列明全部已确认需求标题')
+        covered={nid for feature in p['features'] for nid in feature['need_ids']}
+        if covered!=allowed:raise ValueError('完整功能方案必须覆盖全部且仅覆盖当前已确认需求')
+        p['component_recommendations']=catalog.validated_recommendations(p,catalogs)
+        p.update(baseline_id=base['id'],tone_id=tone['id'],need_ids=sorted(allowed),feedback_ids=sorted(feedback_ids),generation_key=generation_key,knowledge_ids=[r['id'] for r in context['records']],catalog_ids=sorted({rec['catalog_id'] for rec in p['component_recommendations']}),provenance='model' if b.mode=='live' else 'demo',status='pending',document_format='markdown')
+        return [db.add(pid,'proposal',p,u['name'])]
+    return submit(pid,'生成完整功能方案',{'mode':b.mode,'baseline_id':base['id'],'tone_id':tone['id'],'catalog_ids':[r['id'] for r in catalogs],'need_ids':[n['id'] for n in ns],'feedback_ids':sorted(feedback_ids),'generation_key':generation_key},run,u['id'],u['roles'])
 @app.post('/api/projects/{pid}/proposals/{rid}/revise')
 def revise_proposal(pid:str,rid:str,b:s.Proposal,u=Depends(user)):
     access(pid,u,roles=['owner','product','engineering']);old=db.record(rid,pid,'proposal')
+    check_plan(pid,old)
     for f in b.features:
         for nid in f.need_ids:db.record(nid,pid,'need')
+    if {nid for feature in b.features for nid in feature.need_ids}!=set(old['data'].get('need_ids',[])):
+        raise ValueError('修订文档须保留当前全部已确认需求的功能关联')
+    if old['data'].get('document') and len(b.document.strip())<100:raise ValueError('请保留完整功能方案文档')
     updates=b.model_dump(exclude_unset=True);updates.pop('component_recommendations',None)
     return db.add(pid,'proposal',old['data']|updates|{'supersedes':rid},u['name'])
 class Review(s.Strict):
@@ -917,9 +971,11 @@ def prd_text(pid,t):
             f=db.record(fid,pid);lines.append(f'> {f["data"]["quote"]}（来源：{f["data"]["source"]}）')
         for k,v in n['data']['allocation'].items():lines.append(f'- **{ALLOCATION_LABELS.get(k,k)}**：{v}')
     lines+=['\n## 6. 功能方案与基准差异',plan['data']['name']]
-    for f in plan['data']['features']:
-        related='、'.join(db.record(rid,pid,'need')['data']['title'] for rid in f['need_ids'])
-        lines.extend([f'### {f["name"]} · {f["relationship"]}',f'Premier 做法：{f["premier_behavior"]}',f'建议做法：{f["our_behavior"]}',f'依据：{f["rationale"]}',f'风险：{f["risks"]}',f'关联需求：{related}'])
+    if plan['data'].get('document'):lines.append(plan['data']['document'])
+    else:
+        for f in plan['data']['features']:
+            related='、'.join(db.record(rid,pid,'need')['data']['title'] for rid in f['need_ids'])
+            lines.extend([f'### {f["name"]} · {f["relationship"]}',f'Premier 做法：{f["premier_behavior"]}',f'建议做法：{f["our_behavior"]}',f'依据：{f["rationale"]}',f'风险：{f["risks"]}',f'关联需求：{related}'])
     if plan['data'].get('component_recommendations'):
         lines.append('\n### 公司已有部件复用建议（待工程核对）')
         for rec in plan['data']['component_recommendations']:
@@ -949,14 +1005,14 @@ class PRDSave(s.Strict):
 def save_prd(pid:str,b:PRDSave,u=Depends(user)):
     access(pid,u,roles=['owner','product']);candidate=db.record(b.candidate_id,pid) if b.candidate_id else None
     if candidate and candidate['kind'] not in ('prd_candidate','prd'):raise ValueError('无效 PRD 候选')
+    current_trace=trace(pid)
     with db.connect() as c:
         c.execute('BEGIN IMMEDIATE')
         current=c.execute("SELECT id,data FROM records WHERE project_id=? AND kind='prd' ORDER BY rowid DESC LIMIT 1",(pid,)).fetchone()
         if (current['id'] if current else '')!=b.base_id:raise HTTPException(409,'文档已被更新，请刷新并比较最新版本')
         t={k:(candidate['data'].get(k) if candidate else json.loads(current['data']).get(k)) for k in TRACE_KEYS} if candidate or current else trace(pid)
-        if b.status=='released':
-            current_trace=trace(pid)
-            if any(t.get(k)!=current_trace[k] for k in ('baseline_id','tone_id','proposal_id')):raise ValueError('旧基准或基调的 PRD 不能直接发布')
+        if any(t.get(k)!=current_trace[k] for k in ('baseline_id','tone_id','proposal_id','need_ids')):
+            raise ValueError('需求或完整功能方案已更新，请基于当前方案重新生成并保存 PRD')
         r=db.add(pid,'prd',t|b.model_dump()|{'provenance':'human_edited','previous_id':b.base_id},u['name'],c)
     return r
 @app.get('/api/projects/{pid}/prd/{rid}/docx')
@@ -1073,6 +1129,16 @@ def assistant(pid:str,b:s.AssistantRequest,u=Depends(user)):
     if b.tool=='files':
         return {'answer':'设计文件由设计人员上传；请选择版本进行下载、预览或评审。','citations':[r['id'] for r in context['records'] if r['kind']=='upload'],'context':context,'provenance':'file_lookup'}
     if not b.query:raise ValueError('请输入项目问题')
+    approved=company_directory.approved_facts(u,access,product_access,for_ai=True)
+    terms=[term.casefold() for term in re.split(r'\W+',b.query) if len(term)>1]
+    approved.sort(key=lambda source:sum(term in json.dumps(source,ensure_ascii=False).casefold() for term in terms),reverse=True)
+    for source in approved[:12]:
+        if any(r['id']==source['document_id'] for r in context['records']):continue
+        context['records'].append({'id':source['document_id'],'kind':'company_document','data':{
+            'title':source['document_title'],'source_version':source['document_version'],
+            'product_name':source['product_name'],'product_model':source['product_model'],
+            'facts':source['facts'][:8]}})
+    context['scope']+='；仅逐项已核对且允许 AI 使用的公司资料可供问答检索'
     result=adapters.model_json('回答项目问题，引用仅可使用输入 records 的 id。资料不足时明确说明，不能声称执行了未调用的工具。',{'question':b.query,**context},s.AssistantAnswer) if b.mode=='live' else {'answer':'演示检索结果：当前项目为 '+context['project']['name']+'。以下记录可作为研究依据，最终方案仍由产品经理确认。','citations':[r['id'] for r in context['records'][:5]]}
     if not set(result['citations'])<={r['id'] for r in context['records']}:raise ValueError('模型引用了当前权限范围外的记录')
     cited={r['id']:r for r in context['records']}
@@ -1149,6 +1215,7 @@ def export(pid:str,u=Depends(user)):
 
 accounts.register(app,user,password_hash)
 lifecycle.register(app,user,require_line,require_role,access,product_access)
+company_directory.register(app,user,access,product_access,require_line)
 work_items.register(app,user,access,product_access)
 knowledge_control.register(app,user,access,product_access)
 

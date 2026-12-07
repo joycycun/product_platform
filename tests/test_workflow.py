@@ -133,10 +133,12 @@ def test_complete_workflow():
         confirmed=post(root+'/needs/'+need['id'],data)
         assert 'next_job' not in confirmed
         proposals=job(post(root+'/proposals/generate',{'mode':'demo'}))
-        assert len(proposals)==2
+        assert len(proposals)==1
+        assert all(n['id'] in {nid for feature in proposals[0]['data']['features'] for nid in feature['need_ids']} for n in db.rows(pid,'need') if n['data'].get('status')=='confirmed' and n['id'] not in {r['data'].get('supersedes') for r in db.rows(pid,'need')})
+        assert '完整产品功能方案' in proposals[0]['data']['document']
         repeat=post(root+'/proposals/generate',{'mode':'demo'})
-        assert repeat['status']=='ready' and len(repeat['proposals'])==2
-        selected=proposals[1]
+        assert repeat['status']=='ready' and len(repeat['proposals'])==1
+        selected=proposals[0]
         post(root+'/reviews',{'target_id':selected['id'],'discipline':'工程','conclusion':'通过','comment':'测试方案通过，工程文件另行评审'})
         selection=post(root+'/proposals/'+selected['id']+'/select')
         candidate=job(selection['next_job'])
@@ -339,6 +341,16 @@ def test_uploaded_product_file_auto_extracts_and_recommends(monkeypatch):
         approval=c.post('/api/knowledge/'+catalog_row['id']+'/controls',json={'status':'verified','ai_allowed':True,
             'allowed_roles':['product'],'owner':'产品负责人','reason':'原文与规格已核对'})
         assert approval.status_code==200,approval.text
+        directory=c.get('/api/company-directory').json()
+        model=next(item for item in directory if item['model']=='A100')
+        detail=c.get('/api/company-directory/'+model['id']).json()
+        document=next(item for item in detail['documents'] if item['source_id']==catalog_row['id'])
+        for fact in document['facts']:
+            reviewed=c.post(f"/api/company-directory/{model['id']}/facts/{fact['id']}/review",json={'status':'verified'})
+            assert reviewed.status_code==200,reviewed.text
+        control=c.post('/api/knowledge/'+document['id']+'/controls',json={'status':'verified','ai_allowed':True,
+            'allowed_roles':['product'],'owner':'产品负责人','reason':'逐项核对原文与规格'})
+        assert control.status_code==200,control.text
         comp=c.post(root+'/competitors',json={'brand':'测试品牌','model':'B100','provenance':'demo'}).json()
         base=c.post(root+'/baselines',json={'competitor_id':comp['id'],'reason':'用于测试的参考产品'}).json()
         tone=db.add(pid,'product_tone',tone_body(base['id'])|{'status':'confirmed'},'admin')
@@ -346,9 +358,8 @@ def test_uploaded_product_file_auto_extracts_and_recommends(monkeypatch):
             'allocation':{'software':'广播控制','hardware':'扬声器','interface':'状态接口','acceptance':'现场验收'},
             'status':'confirmed','baseline_id':base['id'],'tone_id':tone['id']},'admin')
         feature={'name':'广播功能','need_ids':[need['id']],'relationship':'新增','premier_behavior':'待核实','our_behavior':'复用扬声器','rationale':'公司现有部件','risks':'需核对功率'}
-        rec={'feature_index':0,'catalog_id':catalog_row['id'],'product_index':0,'component_index':0,'reason':'广播需要扬声器','fit':'candidate','gaps':'需核对声压'}
-        monkeypatch.setattr(adapters,'proposals',lambda *args,**kwargs:[{'name':'方案 A','features':[feature],'component_recommendations':[rec]},
-                                                                     {'name':'方案 B','features':[feature],'component_recommendations':[rec]}])
+        rec={'feature_index':0,'catalog_id':document['id'],'product_index':0,'component_index':0,'reason':'广播需要扬声器','fit':'candidate','gaps':'需核对声压'}
+        monkeypatch.setattr(adapters,'proposals',lambda *args,**kwargs:[{'name':'完整方案','document':'# 完整方案\n'+('覆盖广播需求及软硬件协同。'*12),'features':[feature],'component_recommendations':[rec]}])
         scheduled=c.post(root+'/proposals/generate',json={'mode':'live'}).json()
         for _ in range(100):
             state=c.get('/api/jobs/'+scheduled['job_id']).json()
@@ -395,7 +406,7 @@ def test_keyword_project_and_uploaded_customer_feedback(monkeypatch):
         bad=c.post(root+'/feedback',json={'quote':'这不是文件原话','source':'测试','source_record_id':result['source']['id']})
         assert bad.status_code==422
 
-def test_proposal_generation_merges_reworded_duplicates(monkeypatch):
+def test_proposal_generation_requires_one_complete_document(monkeypatch):
     from backend import adapters
     with TestClient(app) as c:
         c.post('/api/auth/login',json={'name':'admin','password':'test-password-123'})
@@ -410,16 +421,187 @@ def test_proposal_generation_merges_reworded_duplicates(monkeypatch):
             return {'name':'清晰广播','need_ids':[need['id']],'relationship':'新增','premier_behavior':'待核实',
                 'our_behavior':behavior,'rationale':'确认需求','risks':'工程核对'}
         monkeypatch.setattr(adapters,'proposals',lambda *args:[
-            {'name':'候选 A','features':[feature('采用单组扬声器清晰广播')]},
-            {'name':'候选 A 的重复表述','features':[feature('采用单组扬声器，清晰广播。')]},
-            {'name':'候选 B','features':[feature('采用双扬声器分区广播')]}])
+            {'name':'候选 A','document':'# 方案\n'+('覆盖广播需求。'*20),'features':[feature('采用单组扬声器清晰广播')]},
+            {'name':'候选 B','document':'# 方案\n'+('覆盖广播需求。'*20),'features':[feature('采用双扬声器分区广播')]}])
+        scheduled=c.post(root+'/proposals/generate',json={'mode':'demo'}).json()
+        for _ in range(100):
+            task=c.get('/api/jobs/'+scheduled['job_id']).json()
+            if task['status'] in ('completed','failed'):break
+            time.sleep(.05)
+        assert task['status']=='failed',task
+        assert not db.rows(pid,'proposal')
+        monkeypatch.setattr(adapters,'proposals',lambda *args:[{'name':'完整方案','document':'# 完整方案\n'+('覆盖清晰广播需求及软硬件协同。'*12),'features':[feature('统一广播能力')]}])
         scheduled=c.post(root+'/proposals/generate',json={'mode':'demo'}).json()
         for _ in range(100):
             task=c.get('/api/jobs/'+scheduled['job_id']).json()
             if task['status'] in ('completed','failed'):break
             time.sleep(.05)
         assert task['status']=='completed',task
-        assert [row['data']['name'] for row in task['result']]==['候选 A','候选 B']
+        assert len(task['result'])==1
+        assert c.post(root+'/proposals/generate',json={'mode':'demo'}).json()['status']=='ready'
+
+def test_new_feedback_reopens_needs_and_requires_new_plan_and_prd():
+    with TestClient(app) as c:
+        def post(path,data=None,code=200):
+            response=c.post(path,json={} if data is None else data)
+            assert response.status_code==code,response.text
+            return response.json()
+        def job(value):
+            for _ in range(100):
+                task=c.get('/api/jobs/'+value['job_id']).json()
+                if task['status']=='completed':return task['result']
+                assert task['status']!='failed',task
+                time.sleep(.05)
+            assert False,'job timeout'
+        post('/api/auth/login',{'name':'admin','password':'test-password-123'})
+        pid=post('/api/projects',{'product_line':'PA','name':'反馈更新流程','direction':'SIP广播、扬声器'})['id'];root='/api/projects/'+pid
+        comp=post(root+'/competitors',{'brand':'演示品牌','model':'DEMO-1000','provenance':'demo'})
+        base=post(root+'/baselines',{'competitor_id':comp['id'],'reason':'用于流程验证'})
+        tone=post(root+'/product-tones',tone_body(base['id'])|{'generation_mode':'demo'})
+        needs=job(tone['next_job'])
+        def confirm(need):
+            data={k:need['data'][k] for k in ('title','description','feedback_ids','allocation')}
+            return post(root+'/needs/'+need['id'],data|{'status':'confirmed','priority':'high','target_version':'V1','acceptance_method':'现场验证'})
+        current=[confirm(n) for n in needs]
+        first=job(post(root+'/proposals/generate',{'mode':'demo'}))[0]
+        post(root+'/reviews',{'target_id':first['id'],'discipline':'产品','conclusion':'通过','comment':'已评审全部需求'})
+        selected=post(root+'/proposals/'+first['id']+'/select')
+        candidate=job(selected['next_job'])
+        saved=post(root+'/prd',{'candidate_id':candidate['id'],'content':candidate['data']['content'],'note':'初版确认'})
+        feedback=post(root+'/feedback',{'quote':'客户希望广播结束后自动恢复音乐','source':'测试访谈','provenance':'demo'})
+        post(root+'/proposals/'+first['id']+'/select',code=422)
+        post(root+'/prd/generate',{'mode':'demo'},422)
+        post(root+'/prd',{'base_id':saved['id'],'candidate_id':candidate['id'],'content':candidate['data']['content'],'note':'旧草稿'},422)
+        pending=job(feedback['next_job'])
+        assert any(feedback['id'] in n['data']['feedback_ids'] for n in pending)
+        stage=c.get(root+'/timeline').json()['stages']
+        assert next(s for s in stage if s['stage']=='solution_prd')['status']=='returned'
+        for need in pending:confirm(need)
+        new=job(post(root+'/proposals/generate',{'mode':'demo'}))[0]
+        assert new['id']!=first['id'] and feedback['id'] in new['data']['feedback_ids']
+        assert all(n['data']['title'] in new['data']['document'] for n in current)
+        post(root+'/reviews',{'target_id':new['id'],'discipline':'产品','conclusion':'通过','comment':'新增反馈已纳入完整方案'})
+        updated=post(root+'/proposals/'+new['id']+'/select')
+        refreshed=job(updated['next_job'])
+        assert '自动恢复音乐' in refreshed['data']['content']
+        assert db.record(saved['id'],pid)['data']['proposal_id']==first['id']
+        manual=post(root+'/needs',{'title':'断电恢复','description':'恢复供电后继续广播','feedback_ids':[],
+            'allocation':{'software':'状态恢复','hardware':'供电监测','interface':'状态回报','acceptance':'断电重启测试'}})
+        post(root+'/prd/generate',{'mode':'demo'},422)
+        confirm(manual)
+        post(root+'/proposals/'+new['id']+'/select',code=422)
+        third=job(post(root+'/proposals/generate',{'mode':'demo'}))[0]
+        assert '断电恢复' in third['data']['document']
+        assert len(third['data']['need_ids'])==len(new['data']['need_ids'])+1
+
+def test_company_directory_groups_legacy_sources_and_respects_project_access():
+    product={'name':'A100 广播终端','model':'A100','quote':'A100 广播终端包含扬声器',
+        'components':[{'name':'扬声器','model':'SP-8','quote':'广播终端包含扬声器','attributes':[
+            {'name':'功率','value':'8W','kind':'specification','quote':'扬声器功率 8W'}]}]}
+    with TestClient(app) as c:
+        c.post('/api/auth/login',json={'name':'admin','password':'test-password-123'})
+        first=c.post('/api/projects',json={'product_line':'PA','name':'资料项目甲','direction':'网络广播'}).json()['id']
+        second=c.post('/api/projects',json={'product_line':'PA','name':'资料项目乙','direction':'网络广播'}).json()['id']
+        db.add(first,'product_catalog',{'source_id':'source-a','source_title':'A100-甲.pdf','source_version':'1','products':[product]},'admin')
+        db.add(second,'product_catalog',{'source_id':'source-b','source_title':'A100-乙.pdf','source_version':'2','products':[product]},'admin')
+        one=[m for m in c.get('/api/company-directory').json() if m['model']=='A100']
+        assert len(one)==1 and one[0]['document_count']>=2
+        detail=c.get('/api/company-directory/'+one[0]['id']).json()
+        current=[d for d in detail['documents'] if d['scope_id'] in (first,second)]
+        assert len(current)==2 and all(d['facts'][0]['status']=='pending' for d in current)
+        assert len([m for m in c.get('/api/company-directory').json() if m['model']=='A100'])==1
+        create_test_member(c,'knowledge-scoped-viewer','viewer-password',first)
+        with TestClient(app) as viewer:
+            viewer.post('/api/auth/login',json={'name':'knowledge-scoped-viewer','password':'viewer-password'})
+            scoped=viewer.get('/api/company-directory/'+one[0]['id']).json()
+            assert len(scoped['documents'])==1 and scoped['documents'][0]['scope_id']==first
+            assert viewer.post('/api/company-directory/'+one[0]['id']+'/facts/'+scoped['documents'][0]['facts'][0]['id']+'/review',json={'status':'verified'}).status_code in (403,404)
+
+def test_company_directory_component_datasheet_review_and_reference(monkeypatch):
+    from backend import adapters, company_directory
+    from backend.main import access, product_access
+    from pypdf import PdfWriter
+    from pypdf.generic import DictionaryObject,NameObject,StreamObject
+    import io
+    writer=PdfWriter();page=writer.add_blank_page(width=612,height=792)
+    font=DictionaryObject({NameObject('/Type'):NameObject('/Font'),NameObject('/Subtype'):NameObject('/Type1'),NameObject('/BaseFont'):NameObject('/Helvetica')})
+    page[NameObject('/Resources')]=DictionaryObject({NameObject('/Font'):DictionaryObject({NameObject('/F1'):writer._add_object(font)})})
+    stream=StreamObject();stream._data=b'BT /F1 12 Tf 72 720 Td (SP-8 rated power 8W) Tj ET';page[NameObject('/Contents')]=writer._add_object(stream)
+    buffer=io.BytesIO();writer.write(buffer)
+    monkeypatch.setattr(adapters,'config',lambda:{'model':'ready','model_data_allowed':True})
+    monkeypatch.setattr(adapters,'model_json',lambda task,context,schema:{'facts':[
+        {'kind':'specification','name':'额定功率','value':'8W','quote':'SP-8 rated power 8W'}]})
+    with TestClient(app) as c:
+        c.post('/api/auth/login',json={'name':'admin','password':'test-password-123'})
+        pid=c.post('/api/projects',json={'product_line':'PA','name':'新型号资料','direction':'音频广播'}).json()['id']
+        model=c.post('/api/company-directory',json={'project_id':pid,'name':'A200 广播终端','model':'A200','summary':'支持网络广播'}).json()
+        mid=model['id']
+        part=c.post(f'/api/company-directory/{mid}/components',json={'project_id':pid,'name':'扬声器','model':'SP-8','info':'待核对的声学模块'}).json()
+        uploaded=c.post(f'/api/company-directory/{mid}/documents',files={'file':('SP-8.pdf',buffer.getvalue(),'application/pdf')},data={'project_id':pid,'component_id':part['id']})
+        assert uploaded.status_code==200,uploaded.text
+        doc=uploaded.json()['document'];jid=uploaded.json()['next_job']['job_id']
+        for _ in range(100):
+            task=c.get('/api/jobs/'+jid).json()
+            if task['status'] in ('completed','failed'):break
+            time.sleep(.05)
+        assert task['status']=='completed',task
+        detail=c.get('/api/company-directory/'+mid).json()
+        assert len(detail['components'])==1 and len(detail['documents'])==1
+        fact=detail['documents'][0]['facts'][0]
+        assert fact['status']=='pending' and fact['page']==1 and fact['quote']=='SP-8 rated power 8W'
+        assert c.post(f'/api/company-directory/{mid}/references',json={'project_id':pid,'document_id':doc['id'],'component_id':part['id'],'conditions':'已核对后用于选型'}).status_code==422
+        with db.connect() as conn:
+            admin=conn.execute("SELECT id FROM users WHERE name='admin'").fetchone()['id']
+        user={'id':admin,'roles':['product','engineering'],'line_scope':'PA'}
+        assert doc['id'] not in {row['id'] for row in company_directory.authorized_catalogs(user,access,product_access)}
+        assert doc['id'] not in {row['document_id'] for row in c.get('/api/company-directory-search',params={'q':'8W'}).json()}
+        assert c.post(f"/api/company-directory/{mid}/facts/{fact['id']}/review",json={'status':'verified'}).status_code==200
+        control=c.post('/api/knowledge/'+doc['id']+'/controls',json={'status':'verified','ai_allowed':False,'allowed_roles':['product'],
+            'owner':'资料责任人','reason':'已核对原文功率'})
+        assert control.status_code==200,control.text
+        referenced=c.post(f'/api/company-directory/{mid}/references',json={'project_id':pid,'document_id':doc['id'],
+            'component_id':part['id'],'conditions':'已核对后用于选型'})
+        assert referenced.status_code==200,referenced.text
+        assert referenced.json()['data']['document_version']=='1'
+        assert referenced.json()['data']['component_id']==part['id']
+        assert doc['id'] not in {row['id'] for row in company_directory.authorized_catalogs(user,access,product_access)}
+        searched=c.get('/api/company-directory-search',params={'q':'8W'}).json()
+        assert next(row for row in searched if row['document_id']==doc['id'])['facts'][0]['page']==1
+        assert doc['id'] not in {row['document_id'] for row in company_directory.approved_facts(user,access,product_access,for_ai=True)}
+        assert c.post('/api/knowledge/'+doc['id']+'/controls',json={'status':'verified','ai_allowed':True,'allowed_roles':['product'],
+            'owner':'资料责任人','reason':'允许已核对规格用于 AI'}).status_code==200
+        assert doc['id'] in {row['document_id'] for row in company_directory.approved_facts(user,access,product_access,for_ai=True)}
+        eligible=company_directory.authorized_catalogs(user,access,product_access)
+        approved=next(row for row in eligible if row['id']==doc['id'])
+        assert approved['data']['products'][0]['components'][0]['attributes'][0]['value']=='8W'
+        assert c.get('/api/company-documents/'+doc['id']).content.startswith(b'%PDF')
+        updated=c.post(f'/api/company-directory/{mid}/documents',files={'file':('SP-8-v2.txt',b'SP-8 rated power 8W. Version two.')},
+            data={'project_id':pid,'component_id':part['id'],'previous_id':doc['id']})
+        assert updated.status_code==200,updated.text
+        assert updated.json()['document']['version']=='2'
+        assert len(c.get('/api/company-directory/'+mid).json()['documents'])==2
+
+def test_company_directory_links_archived_files_after_model_assignment(monkeypatch):
+    from backend import adapters
+    monkeypatch.setattr(adapters,'config',lambda:{'model':'unconfigured','model_data_allowed':False})
+    with TestClient(app) as c:
+        c.post('/api/auth/login',json={'name':'admin','password':'test-password-123'})
+        created=c.post('/api/products',json={'product_line':'PA','name':'历史待补型设备','model':'',
+            'status':'on_sale','owner':'资料责任人'}).json()
+        product_id=created['product']['id']
+        uploaded=c.post('/api/products/'+product_id+'/files',files={'file':('old-datasheet.txt',b'Archived product datasheet.')},
+            data={'category':'规格书'})
+        assert uploaded.status_code==200,uploaded.text
+        before=[m for m in c.get('/api/company-directory').json() if m['name']=='历史待补型设备']
+        assert not before
+        assigned=c.post('/api/products/'+product_id+'/model',json={'model':'HIST-200','reason':'核对历史产品档案'})
+        assert assigned.status_code==200,assigned.text
+        cards=[m for m in c.get('/api/company-directory').json() if m['model']=='HIST-200']
+        assert len(cards)==1 and cards[0]['document_count']==1
+        detail=c.get('/api/company-directory/'+cards[0]['id']).json()
+        document=detail['documents'][0]
+        assert document['source_type']=='product_file' and document['source_id']==uploaded.json()['id']
+        assert c.get(document['download_url']).content==b'Archived product datasheet.'
 
 def test_audio_search_accepts_official_model_pages_only():
     from backend.adapters import official_audio_product

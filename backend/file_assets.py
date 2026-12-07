@@ -39,6 +39,20 @@ def extract_text(ext,blob):
         except Exception:raise ValueError('无法读取 PDF 正文；扫描件请上传可提取文字的版本')
     return None
 
+def extract_pages(ext,blob):
+    """Real PDF pages; unpaginated formats use no invented page number."""
+    if ext=='.pdf':
+        try:
+            reader=PdfReader(io.BytesIO(blob))
+            if reader.is_encrypted:return []
+            if len(reader.pages)>120:raise ValueError('PDF 页数超过 120 页限制')
+            return [(index,text[:60000]) for index,page in enumerate(reader.pages,1)
+                    if (text:=(page.extract_text() or '').strip())]
+        except ValueError:raise
+        except Exception:raise ValueError('无法读取 PDF 正文；扫描件请上传可提取文字的版本')
+    text=extract_text(ext,blob)
+    return [(None,text)] if text else []
+
 def validate_links(pid,meta):
     for nid in meta.need_ids:db.record(nid,pid,'need')
     plan=db.record(meta.proposal_id,pid,'proposal') if meta.proposal_id else None

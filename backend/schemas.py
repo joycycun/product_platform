@@ -152,6 +152,7 @@ class Proposal(Strict):
     name:str
     features:list[Feature]=Field(min_length=1,max_length=30)
     component_recommendations:list[ComponentRecommendation]=Field(default_factory=list,max_length=60)
+    document:str=Field(default='',max_length=200000)
 class CatalogAttribute(Strict):
     name:str=Field(min_length=1,max_length=200)
     value:str=Field(min_length=1,max_length=500)
@@ -170,7 +171,7 @@ class CatalogProduct(Strict):
 class CatalogExtraction(Strict):
     products:list[CatalogProduct]=Field(default_factory=list,max_length=20)
 class Proposals(Strict):
-    proposals:list[Proposal]=Field(min_length=2,max_length=4)
+    proposals:list[Proposal]=Field(min_length=1,max_length=1)
 class NeedResult(Strict):
     needs:list[Need]=Field(min_length=1,max_length=30)
 class Generation(Strict):

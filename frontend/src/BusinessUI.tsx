@@ -25,6 +25,19 @@ export function readableDocument(content:string):string{
  });
 }
 
+export function MarkdownDocument({content}:{content:string}){
+ const lines=content.split(/\r?\n/);
+ const inline=(value:string)=>value.split(/(\*\*[^*]+\*\*)/g).map((part,index)=>part.startsWith('**')&&part.endsWith('**')?<strong key={index}>{part.slice(2,-2)}</strong>:part);
+ return <div className="markdown-document">{lines.map((line,index)=>{
+  const heading=line.match(/^(#{1,4})\s+(.+)$/);
+  if(heading){const level=Math.min(heading[1].length+1,5);return level===2?<h2 key={index}>{inline(heading[2])}</h2>:level===3?<h3 key={index}>{inline(heading[2])}</h3>:level===4?<h4 key={index}>{inline(heading[2])}</h4>:<h5 key={index}>{inline(heading[2])}</h5>}
+  if(/^\s*[-*]\s+/.test(line))return <div className="markdown-bullet" key={index}>• <span>{inline(line.replace(/^\s*[-*]\s+/,''))}</span></div>;
+  if(/^\s*\d+[.)]\s+/.test(line))return <div className="markdown-bullet" key={index}><span>{inline(line.trim())}</span></div>;
+  if(/^>\s?/.test(line))return <blockquote key={index}>{inline(line.replace(/^>\s?/,''))}</blockquote>;
+  return line.trim()?<p key={index}>{inline(line)}</p>:null;
+ })}</div>
+}
+
 export function recordTitle(row:BusinessRow):string{
  const d=row.data;
  if(row.kind==='baseline')return `Premier · ${d.competitor?.brand||''} ${d.competitor?.model||''}`;
@@ -44,7 +57,7 @@ export function RecordContent({row,records=[]}:{row:BusinessRow;records?:Busines
  const d=row.data;
  if(row.kind==='baseline')return <div className="record-content"><p><b>{d.competitor?.brand} {d.competitor?.model}</b> · {d.reason}</p>{link(d.competitor?.url||'')&&<a href={link(d.competitor.url)} target="_blank" rel="noreferrer">查看产品官网 ↗</a>}{d.competitor?.summary&&<details><summary>搜索摘要</summary><p className="source-text">{d.competitor.summary}</p></details>}{(d.facts||[]).map((f:any,i:number)=><p key={i}><b>{f.status==='verified'?'已核实':'待核实'}</b> · {f.text}<br/><small>原文：{f.quote}</small></p>)}{!!d.unknowns?.length&&<p>待核实：{d.unknowns.join('；')}</p>}</div>;
  if(row.kind==='need')return <div className="record-content"><p>{d.description}</p><span className="badge">{d.status==='confirmed'?'已确认':d.status==='deferred'?'暂缓':d.status==='rejected'?'不采用':'待产品经理确认'}</span>{(d.feedback_ids||[]).length?<p>客户反馈：{d.feedback_ids.map((id:string)=>records.find(x=>x.id===id)?.data.quote||'历史反馈').join('；')}</p>:<p>依据：已确认产品基调与 Premier；待客户验证。</p>}{['scenario','priority','target_version','acceptance_method','decision_reason','change_impact','change_decision','owner','dependencies'].filter(key=>d[key]).map(key=><p key={key}>{labels(key)}：{d[key]}</p>)}<dl className="field-list">{Object.entries(d.allocation||{}).map(([key,value])=><div key={key}><dt>{labels(key)}</dt><dd>{String(value)}</dd></div>)}</dl></div>;
- if(row.kind==='proposal')return <div className="record-content">{(d.features||[]).map((f:any,i:number)=><section className="feature-summary" key={i}><h4>{f.name} · {f.relationship}</h4><p><b>Premier 做法：</b>{f.premier_behavior}</p><p><b>建议做法：</b>{f.our_behavior}</p><p><b>依据：</b>{f.rationale}</p><p><b>风险：</b>{f.risks}</p>{(d.component_recommendations||[]).filter((rec:any)=>rec.feature_index===i).map((rec:any,j:number)=><div className="component-recommendation" key={j}><b>推荐复用部件：{rec.component_name||'待核实部件'}{rec.component_model&&' · '+rec.component_model}</b><p>来自公司产品：{rec.product_name||'待核实产品'}{rec.product_model&&' · '+rec.product_model}</p><p>推荐理由：{rec.reason}</p><p>匹配情况：{rec.fit==='gap'?'存在差距，需重新选型':'候选，待工程核对'}{rec.gaps&&' · '+rec.gaps}</p><p>原文依据：{rec.source_quote}</p><dl className="field-list">{(rec.attributes||[]).map((attr:any,k:number)=><div key={k}><dt>{attr.kind==='performance'?'性能':'规格'} · {attr.name}</dt><dd>{attr.value}<small>原文：{attr.quote}</small></dd></div>)}</dl></div>)}</section>)}</div>;
+ if(row.kind==='proposal')return <div className="record-content">{d.document?<MarkdownDocument content={d.document}/>:null}{!d.document&&(d.features||[]).map((f:any,i:number)=><section className="feature-summary" key={i}><h4>{f.name} · {f.relationship}</h4><p><b>Premier 做法：</b>{f.premier_behavior}</p><p><b>建议做法：</b>{f.our_behavior}</p><p><b>依据：</b>{f.rationale}</p><p><b>风险：</b>{f.risks}</p></section>)}{!!d.component_recommendations?.length&&<details><summary>公司部件推荐与原文依据 · {d.component_recommendations.length}</summary>{d.component_recommendations.map((rec:any,j:number)=><div className="component-recommendation" key={j}><b>{rec.component_name||'待核实部件'}{rec.component_model&&' · '+rec.component_model}</b><p>{rec.product_name||'待核实产品'}{rec.product_model&&' · '+rec.product_model}</p><p>推荐理由：{rec.reason}</p><p>匹配情况：{rec.fit==='gap'?'存在差距，需重新选型':'候选，待工程核对'}{rec.gaps&&' · '+rec.gaps}</p><p>原文依据：{rec.source_quote}</p></div>)}</details>}</div>;
  if(row.kind==='facts')return <div className="record-content">{(d.facts||[]).map((f:any,i:number)=><p key={i}>{f.text}<br/><small>原文：{f.quote}</small></p>)}</div>;
  if(row.kind==='source')return <div className="record-content">{link(d.url||'')&&<a href={link(d.url)} target="_blank" rel="noreferrer">打开来源 ↗</a>}<details><summary>查看产品页原文</summary><div className="source-text">{d.text}</div></details></div>;
  if(row.kind==='feedback')return <div className="record-content">{d.product_name&&<p>已有产品：{d.product_name}</p>}<blockquote>{d.quote}</blockquote><p>来源：{d.source}{d.scenario?' · 场景：'+d.scenario:''}</p>{d.design_reference&&<p>新产品设计参考：{d.design_reference}</p>}</div>;

@@ -19,6 +19,10 @@ STAGE_ROLES={'requirements':('product','sales','marketing','support'), 'position
              'release_readiness':('product','sales','marketing','support','engineering','test','release'),'release':('product','release')}
 PRODUCT_UPLOADS=file_assets.UPLOAD_EXTENSIONS|{'.bin','.hex','.zip','.csv','.xlsx'}
 
+class ProductModelAssignment(s.Strict):
+    model:str
+    reason:str
+
 def checked_date(value):
     if not value:return None
     try:return datetime.fromisoformat(value).date().isoformat()
@@ -81,6 +85,22 @@ def register(app,user,require_line,require_role,access,product_access):
             c.execute('INSERT INTO products(id,line,name,model,status,owner,target_scenario,origin,created_at,target_market) VALUES(?,?,?,?,?,?,?,?,?,?)',
                 (product_id,body.product_line,body.name,body.model,body.status,body.owner,body.target_scenario,'existing',db.now(),body.target_market))
             c.execute('INSERT INTO product_members VALUES(?,?,?)',(product_id,u['id'],'owner'))
+        return detail(product_id,u)
+
+    @app.post('/api/products/{product_id}/model')
+    def assign_product_model(product_id:str,b:ProductModelAssignment,u=Depends(user)):
+        product=product_access(product_id,u,write=True,roles=('product',))
+        model=b.model.strip()
+        if not model or len(model)>120:raise ValueError('请填写有效产品型号')
+        if len(b.reason.strip())<2:raise ValueError('请填写补录依据')
+        if product['model'] and product['model']!=model:raise ValueError('已登记型号的更改需在产品档案中另行核对')
+        with db.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            c.execute('UPDATE products SET model=? WHERE id=? AND model=?',(model,product_id,product['model']))
+            c.execute('INSERT INTO product_work_items VALUES(?,?,?,?,?,?)',(db.uid(),product_id,'model_assignment',
+                json.dumps({'model':model,'reason':b.reason.strip(),'author':u['name']},ensure_ascii=False),db.now(),u['name']))
+            from . import company_directory
+            company_directory.sync_legacy(c)
         return detail(product_id,u)
 
     @app.get('/api/products/{product_id}')
@@ -244,6 +264,21 @@ def register(app,user,require_line,require_role,access,product_access):
         if tone and current_needs and all(n['data'].get('status')=='confirmed' and n['data'].get('tone_id')==tone['id'] for n in current_needs):derived['scope']='completed'
         decisions={e['decision']:e for e in events if e['status']=='completed' and e['decision']}
         if latest('selection') and latest('prd') and 'prd_approval' in decisions and 'technical_feasibility' in decisions:derived['solution_prd']='completed'
+        if not releases:
+            active=[n for n in current_needs if tone and n['data'].get('tone_id')==tone['id']]
+            feedback_ids={r['id'] for r in records if r['kind']=='feedback'}
+            covered_feedback={fid for n in active for fid in n['data'].get('feedback_ids',[])}
+            confirmed_ids={n['id'] for n in active if n['data'].get('status')=='confirmed'}
+            scope_decision=decisions.get('scope_approval')
+            if scope_decision and (not confirmed_ids.issubset(set(scope_decision['output_ids'])) or any(n['data'].get('status')=='pending' for n in active) or feedback_ids-covered_feedback):
+                derived['scope']='returned'
+            selection=latest('selection');plan=next((r for r in records if selection and r['id']==selection['data'].get('proposal_id')),None)
+            if plan:
+                try:main.check_plan(pid,plan)
+                except ValueError:derived['solution_prd']='returned'
+                else:
+                    prd=latest('prd')
+                    if prd and prd['data'].get('proposal_id')!=plan['id']:derived['solution_prd']='returned'
         if releases:derived['release']='completed'
         result=[]
         for stage in STAGES:
