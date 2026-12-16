@@ -34,10 +34,7 @@ def test_test_handoff_case_result_retest_and_designated_reviewer():
             'role':'test','roles':['test'],'product_lines':['PA'],'project_ids':[pid]}).json()['id']
         assert admin.post('/api/admin/projects/'+pid+'/approvers',json={'decision':'test_conclusion','user_ids':[reviewer]}).status_code==200
         need=db.add(pid,'need',{'title':'广播清晰度','status':'confirmed'},'admin')
-        prototype=create_item(admin,pid,'prototype_integration',batch='P1',software_version='FW2',hardware_version='HW2',structure_version='ST1')
-        assert prototype.status_code==200,prototype.text
-        prototype_id=prototype.json()['id']
-        handoff=create_item(admin,pid,'test_handoff',prototype_id=prototype_id,scope='广播清晰度',status='pending_review')
+        handoff=create_item(admin,pid,'test_handoff',software_version='FW2',hardware_version='HW2',structure_version='ST1',scope='广播清晰度',excluded_scope='无',status='pending_review')
         assert handoff.status_code==200,handoff.text
         with TestClient(app) as other_user:
             login(other_user,'six-test-other')
@@ -48,17 +45,17 @@ def test_test_handoff_case_result_retest_and_designated_reviewer():
             case=create_item(tester,pid,'test_case',need_ids=[need['id']],steps='连接扬声器并播放语音',expected='走廊可清晰听见',status='completed')
             assert case.status_code==200,case.text
             case_id=case.json()['id']
-            premature=create_item(tester,pid,'test_result',case_id=case_id,prototype_id=prototype_id,outcome='failed')
+            premature=create_item(tester,pid,'test_result',case_id=case_id,handoff_id=handoff.json()['id'],outcome='failed')
             assert premature.status_code==422
             approved=create_item(tester,pid,'test_handoff_review',source_ids=[handoff.json()['id']],status='completed')
             assert approved.status_code==200,approved.text
-            failed=create_item(tester,pid,'test_result',case_id=case_id,prototype_id=prototype_id,outcome='failed')
+            failed=create_item(tester,pid,'test_result',case_id=case_id,handoff_id=handoff.json()['id'],outcome='failed')
             assert failed.status_code==200,failed.text
             issue=create_item(tester,pid,'issue',result_id=failed.json()['id'],status='open',severity='high')
             assert issue.status_code==200,issue.text
             without_retest=create_item(tester,pid,'issue',result_id=failed.json()['id'],status='closed',previous_id=issue.json()['id'])
             assert without_retest.status_code==422
-            passed=create_item(tester,pid,'test_result',case_id=case_id,prototype_id=prototype_id,outcome='passed')
+            passed=create_item(tester,pid,'test_result',case_id=case_id,handoff_id=handoff.json()['id'],outcome='passed')
             closed=create_item(tester,pid,'issue',result_id=failed.json()['id'],status='closed',fix_version='FW2.1',
                 retest_result_id=passed.json()['id'],previous_id=issue.json()['id'])
             assert closed.status_code==200,closed.text
@@ -174,11 +171,12 @@ def test_contractor_only_sees_assigned_structure_task_and_its_files():
         contractor=admin.post('/api/admin/accounts',json={'name':'six-structure-contractor','password':'test-password-123',
             'role':'contractor','roles':['contractor'],'product_lines':['PA'],'project_ids':[pid]}).json()['id']
         need=db.add(pid,'need',{'title':'外壳安装','status':'confirmed'},'admin')
+        prd=db.add(pid,'prd',{'content':'结构设计基线'},'admin')
         with db.connect() as c:
             for decision in ('scope_approval','prd_approval'):
                 c.execute('INSERT INTO stage_events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                     (db.uid(),pid,'scope' if decision=='scope_approval' else 'solution_prd','main','completed',
-                    'admin',None,None,None,'','人工批准','[]',decision,'admin',db.now()))
+                    'admin',None,None,None,'','人工批准',json.dumps([prd['id']] if decision=='prd_approval' else [need['id']]),decision,'admin',db.now()))
         task=create_item(admin,pid,'engineering_task',track='structure',need_ids=[need['id']],target_version='ST2',
             assignee_id=contractor,status='open')
         assert task.status_code==200,task.text

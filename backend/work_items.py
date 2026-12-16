@@ -4,7 +4,7 @@ from datetime import date
 from fastapi import Depends, HTTPException
 from pydantic import Field
 from typing import Literal
-from . import db, schemas as s, accounts, adapters
+from . import db, schemas as s, accounts, adapters, pbx, handoffs, design_basis
 
 PROJECT_ROLES={
     'market_feedback':('product','marketing'),
@@ -16,7 +16,7 @@ PROJECT_ROLES={
     'test_plan':('engineering','test'),
     'test_result':('engineering','support','test'),
     'issue':('product','engineering','support','test'),
-    'pilot':('product','sales','support','test'),
+    'pilot':('test',),
     'release_preparation':('product','sales','marketing','engineering','support','release'),
     'delivery_material':('product','sales','marketing','support','release'),
     'test_handoff':('engineering',),
@@ -44,11 +44,15 @@ class ProjectItem(s.Strict):
     status:Status='open'
     due_date:str=''
     track:Literal['general','software','hardware','structure']='general'
+    software_area:Literal['','frontend','backend','app','integration','deployment']=''
     source_ids:list[str]=Field(default_factory=list,max_length=30)
     version_id:str=''
     previous_id:str=''
     need_ids:list[str]=Field(default_factory=list,max_length=50)
+    prd_id:str=''
     prototype_id:str=''
+    handoff_id:str=''
+    device_id:str=Field(default='',max_length=120)
     case_id:str=''
     result_id:str=''
     steps:str=Field(default='',max_length=4000)
@@ -144,11 +148,12 @@ def register(app,user,access,product_access):
     @app.get('/api/projects/{pid}/work-items')
     def project_items(pid:str,u=Depends(user)):
         access(pid,u)
-        rows=current(db.rows(pid,'work_item'))
+        history=db.rows(pid,'work_item')
+        rows=current(history)
         if set(u['roles'])=={'contractor'}:
             return [r for r in rows if r['data'].get('kind')=='engineering_task' and r['data'].get('track')=='structure'
                     and r['data'].get('assignee_id')==u['id']]
-        return rows
+        return [r|{'data':handoffs.resolved(r['data'],history)} if r['data'].get('kind')=='test_handoff' else r for r in rows]
 
     @app.post('/api/projects/{pid}/work-items')
     def save_project_item(pid:str,b:ProjectItem,u=Depends(user)):
@@ -182,47 +187,82 @@ def register(app,user,access,product_access):
                 data=json.loads(row['data'])
                 if subkind and data.get('kind')!=subkind:raise ValueError('关联对象类型不符')
                 return data
+            active_need_ids={r['id'] for r in design_basis.active(db.rows(pid,'need'))}
             for need_id in b.need_ids:
+                if need_id not in active_need_ids:raise ValueError('请选择需求的当前版本')
                 if linked(need_id,'need').get('status')!='confirmed':raise ValueError('测试或任务只能关联已确认需求')
             if b.kind=='engineering_task':
-                if not b.need_ids or not b.target_version:raise ValueError('研发任务须关联已确认需求和目标版本')
+                if not b.target_version:raise ValueError('研发任务须填写目标版本')
                 approved={r['decision'] for r in c.execute("SELECT decision FROM stage_events WHERE project_id=? AND status='completed'",(pid,))}
                 if not {'scope_approval','prd_approval'}<=approved:raise ValueError('研发任务须基于已确认的需求范围和 PRD 基线')
+                prd=db.record(b.prd_id,pid,'prd') if contractor and b.prd_id else design_basis.approved_prd(pid,c)
+                if not prd:raise ValueError('请先在产品设计阶段批准具体 PRD 版本')
+                for rid in b.source_ids:
+                    source=db.record(rid,pid)
+                    if contractor:continue
+                    if source['kind']=='prd':continue
+                    if source['kind']!='company_reference':raise ValueError('任务依据仅可选择已确认需求及知识库引用资料')
+                    from . import company_directory,knowledge_control
+                    doc=c.execute('SELECT * FROM company_documents WHERE id=?',(source['data'].get('document_id'),)).fetchone()
+                    control=knowledge_control.latest(doc['id']) if doc else None
+                    if not control or control['status']!='verified' or not set(control['allowed_roles'])&set(u['roles']):raise ValueError('知识库资料版本须已核对且允许当前角色复用')
+                    if not doc or not company_directory.visible_scope(doc['scope_type'],doc['scope_id'],u,access,product_access) or not knowledge_control.visible(doc['id'],u['roles']):
+                        raise HTTPException(403,'无权引用此知识库资料版本')
+                # The server selects the approved version, never a caller-supplied draft.
+                b=b.model_copy(update={'prd_id':prd['id'],'source_ids':list(dict.fromkeys([prd['id']]+[rid for rid in b.source_ids if db.record(rid,pid)['kind']=='company_reference']))})
                 if b.assignee_id and not c.execute('''SELECT 1 FROM members m JOIN project_role_grants g ON g.project_id=m.project_id AND g.user_id=m.user_id
                     WHERE m.project_id=? AND m.user_id=? AND g.role='contractor' ''',(pid,b.assignee_id)).fetchone():
                     raise ValueError('外包任务负责人不属于当前项目')
-            if b.kind=='prototype_integration' and not (b.batch and b.software_version and b.hardware_version and b.structure_version):
-                raise ValueError('样机须填写批次和软件、硬件、结构版本')
+            if b.kind=='prototype_integration':
+                raise ValueError('样机与系统集成工作区已合并，请在测试移交登记交付版本')
             if b.kind=='test_handoff':
-                linked(b.prototype_id,'work_item','prototype_integration')
-                if not b.scope:raise ValueError('测试移交须明确功能范围')
+                if b.prototype_id:
+                    legacy=linked(b.prototype_id,'work_item','prototype_integration')
+                    b=b.model_copy(update={key:getattr(b,key) or legacy.get(key,'') for key in handoffs.VERSION_FIELDS})
+                if not b.software_version.strip():raise ValueError('测试移交须填写交付软件版本')
+                if not (pbx.is_pbx(pid) and not pbx.hardware_change(pid)) and not (b.hardware_version.strip() and b.structure_version.strip()):
+                    raise ValueError('测试移交须填写交付硬件和结构版本；复用时注明复用版本')
+                if not b.scope.strip():raise ValueError('测试移交须明确功能范围')
+                if not b.excluded_scope.strip():raise ValueError('测试移交须记录已知问题；没有已知问题时请明确填写“无”')
+            def reviewed_handoff():
+                if b.handoff_id:
+                    linked(b.handoff_id,'work_item','test_handoff')
+                    candidates={b.handoff_id}
+                elif b.prototype_id:
+                    linked(b.prototype_id,'work_item','prototype_integration')
+                    candidates={r['id'] for r in db.rows(pid,'work_item') if r['data'].get('kind')=='test_handoff' and r['data'].get('prototype_id')==b.prototype_id}
+                else:raise ValueError('请选择已审核的测试移交记录')
+                reviews=current(db.rows(pid,'work_item'))
+                if not any(r['data'].get('kind')=='test_handoff_review' and r['data'].get('status')=='completed' and candidates.intersection(r['data'].get('source_ids',[])) for r in reviews):
+                    raise ValueError('测试须基于已审核的研发移交记录')
             if b.kind=='test_handoff_review':
                 if not b.source_ids or not any(linked(rid,'work_item').get('kind')=='test_handoff' for rid in b.source_ids):
-                    raise ValueError('移交审核须引用测试移交包')
+                    raise ValueError('移交审核须引用测试移交记录')
             if b.kind=='test_plan' and b.status=='completed':
-                if not b.prototype_id or not b.scope:raise ValueError('完成测试计划须指定样机和测试范围')
-                linked(b.prototype_id,'work_item','prototype_integration')
-                reviews=[r for r in db.rows(pid,'work_item') if r['data'].get('kind')=='test_handoff_review' and r['data'].get('status')=='completed']
-                if not any(b.prototype_id==linked(rid,'work_item','test_handoff').get('prototype_id') for review in reviews for rid in review['data'].get('source_ids',[])):
-                    raise ValueError('测试计划须基于已审核的研发移交包')
+                if not b.scope:raise ValueError('完成测试计划须指定测试范围')
+                reviewed_handoff()
             if b.kind=='test_case':
                 if not b.need_ids or not b.steps or not b.expected:raise ValueError('用例须关联已确认需求、步骤和预期结果')
             if b.kind=='pilot' and b.case_id:
                 linked(b.case_id,'work_item','test_case')
+            if b.kind=='pilot' and not any(c.execute("SELECT 1 FROM records WHERE id=? AND project_id=? AND kind='pilot_file'",(rid,pid)).fetchone() or
+                (source:=c.execute("SELECT data FROM records WHERE id=? AND project_id=? AND kind='upload'",(rid,pid)).fetchone())
+                and json.loads(source['data']).get('purpose')=='test' for rid in b.source_ids):
+                raise ValueError('客户试点及反馈须由测试人员上传试点文件')
             if b.kind=='test_result':
                 if linked(b.case_id,'work_item','test_case').get('status')!='completed':raise ValueError('测试用例须经测试人员确认')
-                linked(b.prototype_id,'work_item','prototype_integration')
                 if not b.outcome:raise ValueError('测试结果须填写执行结论')
-                reviews=[r for r in db.rows(pid,'work_item') if r['data'].get('kind')=='test_handoff_review' and r['data'].get('status')=='completed']
-                if not any(b.prototype_id==linked(rid,'work_item','test_handoff').get('prototype_id') for review in reviews for rid in review['data'].get('source_ids',[]) if c.execute('SELECT 1 FROM records WHERE id=? AND project_id=?',(rid,pid)).fetchone()):
-                    raise ValueError('测试结果须基于已审核的研发移交包')
+                reviewed_handoff()
             if b.kind=='issue':
                 if b.result_id and linked(b.result_id,'work_item','test_result').get('outcome')!='failed':raise ValueError('测试问题须关联失败结果')
                 if b.status=='closed':
                     if not b.fix_version or not b.retest_result_id:raise ValueError('关闭问题须填写修复版本和复测结果')
                     if linked(b.retest_result_id,'work_item','test_result').get('outcome')!='passed':raise ValueError('关闭问题须通过复测')
             if b.kind=='test_conclusion':
-                if not any(linked(rid,'work_item').get('kind')=='test_result' for rid in b.source_ids):raise ValueError('测试结论须引用执行结果')
+                if not any((c.execute("SELECT 1 FROM records WHERE id=? AND project_id=? AND kind='test_run_result'",(rid,pid)).fetchone() or
+                    (c.execute("SELECT data FROM records WHERE id=? AND project_id=? AND kind='work_item'",(rid,pid)).fetchone() and
+                     linked(rid,'work_item').get('kind')=='test_result')) for rid in b.source_ids):
+                    raise ValueError('测试结论须引用执行结果')
             if b.kind=='release_review':
                 if not b.risk_decision:raise ValueError('发布评审须明确未解决问题的风险决定')
                 linked(b.result_id,'work_item','test_conclusion')
@@ -261,8 +301,15 @@ def register(app,user,access,product_access):
             unresolved=[row for row in latest if row['data'].get('kind')=='issue' and row['data'].get('status')!='closed']
             if b.status=='completed' and unresolved and not b.risk_decision:
                 raise ValueError('存在未关闭问题，须记录影响与风险处理决定')
-            extra['coverage']={'confirmed_cases':len(cases),'executed_cases':sum(latest_results.get(row['id']) in ('passed','failed','blocked') for row in cases),
-                               'passed_cases':sum(latest_results.get(row['id'])=='passed' for row in cases),'unresolved_issues':len(unresolved)}
+            run_result=next((row for row in reversed(db.rows(pid,'test_run_result')) if row['id'] in b.source_ids),None)
+            if run_result:
+                counts=run_result['data']['counts']
+                extra['coverage']={'confirmed_cases':run_result['data']['total'],'executed_cases':sum(counts.get(kind,0) for kind in ('passed','failed','pending','blocked')),
+                                   'passed_cases':counts.get('passed',0),'unresolved_issues':len(unresolved)}
+                extra['outcome']=run_result['data']['status']
+            else:
+                extra['coverage']={'confirmed_cases':len(cases),'executed_cases':sum(latest_results.get(row['id']) in ('passed','failed','blocked') for row in cases),
+                                   'passed_cases':sum(latest_results.get(row['id'])=='passed' for row in cases),'unresolved_issues':len(unresolved)}
         return db.add(pid,'work_item',b.model_dump()|extra|{'decision':'progress_record','source_line':u['line_scope']},u['name'])
 
     @app.get('/api/products/{product_id}/work-items')

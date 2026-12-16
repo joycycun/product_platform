@@ -70,8 +70,8 @@ def official_audio_product(item):
                 summary=item.get('content','')[:5000],provenance='live_search',model_verified=False,
                 source_title=title,source_kind='official_product_page',status='candidate_needs_verification')
 
-def extract_product_page(url):
-    if not official_product_url(url):raise ValueError('只自动分析已识别厂商的具体产品页；请提供产品官网链接或手工录入资料原文')
+def extract_product_page(url,product_check=official_product_url):
+    if not product_check(url):raise ValueError('只自动分析已识别厂商的具体产品页；请提供产品官网链接或手工录入资料原文')
     key=os.getenv('TAVILY_API_KEY')
     if not key:raise ValueError('网页提取未配置 TAVILY_API_KEY；请手工录入产品页原文')
     with httpx.Client(timeout=55) as client:
@@ -80,7 +80,7 @@ def extract_product_page(url):
         response.raise_for_status()
     result=response.json().get('results',[])
     requested_path=urlparse(url).path.rstrip('/').lower()
-    page=next((item for item in result if official_product_url(item.get('url',''))==official_product_url(url)
+    page=next((item for item in result if product_check(item.get('url',''))==product_check(url)
                and urlparse(item.get('url','')).path.rstrip('/').lower()==requested_path),None)
     if not page:raise ValueError('产品页正文提取失败；请检查链接或手工录入原文')
     content=page.get('raw_content','')
@@ -147,7 +147,10 @@ def model_json(task,context,schema):
             messages.append({'role':'user','content':'上一次输出未通过需求格式校验：'+detail+'。请重新输出完整 JSON。每条需求的标题、描述以及软件、硬件、接口、验收四项都必须填写；不要输出空白占位项。保留所有有依据的需求和输入反馈 ID。'})
 
 def needs(feedbacks,baseline,mode,context=None):
-    if mode=='live':return model_json('根据已确认产品基调、Premier 网页事实、项目目标及可用客户反馈，生成待产品经理确认的需求，并分别拆解软件、硬件、接口和联合验收。不要输出空白需求、占位项或空字符串；每条需求必须完整填写标题、描述、软件、硬件、接口和验收。迭代项目可参考 inherited_product_context 中的在售反馈、问题和基线版本；这些历史材料是设计参考，不能自动视为新需求已确认。即使没有客户反馈也要基于基调提出需求草稿，并在描述中明确“待客户验证”；此时 feedback_ids 为空。若有反馈，feedback_ids 只能引用输入中的 id。status 必须 pending，不得把未核实的 Premier 规格当事实。',{'feedbacks':feedbacks,'baseline':baseline,'project_context':context},NeedResult)['needs']
+    if mode=='live':return model_json((context or {}).get('product_line_guidance','')+'根据已确认产品基调、Premier 网页事实、项目目标及可用客户反馈，生成待产品经理确认的需求，并分别拆解软件、硬件、接口和联合验收。不要输出空白需求、占位项或空字符串；每条需求必须完整填写标题、描述、软件、硬件、接口和验收。迭代项目可参考 inherited_product_context 中的在售反馈、问题和基线版本；这些历史材料是设计参考，不能自动视为新需求已确认。即使没有客户反馈也要基于基调提出需求草稿，并在描述中明确“待客户验证”；此时 feedback_ids 为空。若有反馈，feedback_ids 只能引用输入中的 id。status 必须 pending，不得把未核实的 Premier 规格当事实。',{'feedbacks':feedbacks,'baseline':baseline,'project_context':context},NeedResult)['needs']
+    if (context or {}).get('project',{}).get('product_line')=='PBX':
+        inputs=[(f['data']['quote'][:60],[f['id']]) for f in feedbacks] or [('用户角色、Web / App 使用流程',[]),('接口集成、兼容性与升级回滚',[])]
+        return [dict(title=title,description='PBX 软件需求草稿，待客户验证：'+title,feedback_ids=ids,status='pending',allocation=dict(software='定义页面、用户流程、权限、状态和异常处理',hardware='默认复用现有平台；部署兼容性与性能待验证',interface='定义 API / SIP 接口契约、认证及错误处理',acceptance='验证功能、角色权限、兼容性、升级迁移与回滚')) for title,ids in inputs]
     if feedbacks:
         return [dict(title='待确认：'+f['data']['quote'][:36],description='演示规则草稿：'+f['data']['quote'],feedback_ids=[f['id']],status='pending',allocation=dict(software='定义事件优先级、状态转换、配置入口与异常恢复；待软件负责人确认',hardware='核对显示、警示灯、驱动供电与结构安装空间；待硬件负责人确认',interface='草拟事件类型、模式、序列号与故障回执；字段及超时待双方确认',acceptance='正常/断网/掉电场景联合测试；量化阈值、测试条件与责任人待评审')) for f in feedbacks]
     tone=(context or {}).get('product_tone') or {}
@@ -157,7 +160,7 @@ def needs(feedbacks,baseline,mode,context=None):
         ('差异化体验与约束',data.get('differentiation','差异化重点待核实')+'；'+data.get('constraints','项目约束待核实'))]]
 
 def proposals(confirmed,baseline,constraints,mode,context=None):
-    if mode=='live':return model_json('只生成一份覆盖全部已确认需求的完整产品功能方案，不按需求逐条生成独立方案，也不要输出方案 A/B。document 必须是可直接阅读的完整 Markdown 文档，包含产品目标与范围、需求覆盖、端到端使用场景、功能与交互、软件实现、硬件与结构、接口和异常处理、已有部件复用、验收与风险及待决事项。features 是这份文档的结构化功能索引，可按能力分组；其 need_ids 的并集必须恰好覆盖输入的全部已确认需求。逐项给出 premier 关系、来源和风险；premier 未知时写待核实。优先检查 company_catalogs 中公司已有产品部件，只有明确规格性能证据才推荐。component_recommendations 必须引用输入中的 catalog_id、product_index、component_index、feature_index；规格不足时 fit=gap 并说明差距。没有合适部件时保持空列表，不编造型号或性能。',{'needs':confirmed,'baseline':baseline,'constraints':constraints,'project_context':context},Proposals)['proposals']
+    if mode=='live':return model_json((context or {}).get('product_line_guidance','')+'只生成一份覆盖全部已确认需求的完整产品功能方案，不按需求逐条生成独立方案，也不要输出方案 A/B。document 必须是可直接阅读的完整 Markdown 文档，包含产品目标与范围、需求关联检查、端到端使用场景、功能与交互、软件实现、硬件与结构、接口和异常处理、已有部件复用、验收与风险及待决事项。第 2 节标题必须为“2. 需求关联检查”，仅给出已确认需求数、已关联功能项数、未关联需求数，仅列出未关联或需人工确认的需求及原因；全部关联时写“已确认需求均已关联功能项”。文档禁止逐行重复的需求功能对照表、完整记录 ID、features.need_ids 等内部字段说明。features 是这份文档的结构化功能索引，可按能力分组；其 need_ids 的并集必须恰好覆盖输入的全部已确认需求。逐项给出 premier 关系、来源和风险；premier 未知时写待核实。优先检查 company_catalogs 中公司已有产品部件，只有明确规格性能证据才推荐。component_recommendations 必须引用输入中的 catalog_id、product_index、component_index、feature_index；规格不足时 fit=gap 并说明差距。没有合适部件时保持空列表，不编造型号或性能。',{'needs':confirmed,'baseline':baseline,'constraints':constraints,'project_context':context},Proposals)['proposals']
     need_ids=[r['id'] for r in confirmed]
     titles='、'.join(r['data']['title'] for r in confirmed)
     features=[
@@ -184,4 +187,33 @@ def proposals(confirmed,baseline,constraints,mode,context=None):
     lines.extend('- '+need['data']['title']+'：'+need['data'].get('allocation',{}).get('acceptance','待明确') for need in confirmed)
     lines.extend(['\n## 10. 风险与待决事项','Premier 未核实规格、软硬件接口、供电、结构空间、成本及验收阈值均须人工确认。',
                   'CAD、STEP 和结构图由设计人员在专业工具中完成后上传。'])
+    if (context or {}).get('project',{}).get('product_line')=='PBX':
+        features[1].update(name='软件集成与升级恢复',our_behavior='定义前后端、App、API 集成与权限，验证兼容性和升级回滚',rationale='整合软件需求及部署约束',risks='接口兼容、权限隔离、数据迁移及回滚需验证')
+        lines=[line.replace('硬件与结构实现','硬件平台复用与兼容性').replace('软硬件接口与异常处理','API / SIP 集成与异常处理').replace('Premier 未核实规格、软硬件接口、供电、结构空间、成本及验收阈值均须人工确认。','界面状态、角色权限、接口契约、部署兼容性、数据迁移与回滚策略须人工确认。') for line in lines]
+        lines.extend(['\n## 11. 软件交付范围与界面设计','软件范围：'+str(((context or {}).get('software_profile') or {}).get('data',{}).get('deployment','待确认')), '升级回滚：'+str(((context or {}).get('software_profile') or {}).get('data',{}).get('upgrade_rollback','待确认')), '界面：'+'、'.join(r['data']['title'] for r in (context or {}).get('software_screens',[]))])
     return [dict(name='完整功能方案 · 待评审',document='\n'.join(lines),features=features,component_recommendations=[])]
+
+
+PBX_DOMAINS={'3cx.com':'3CX','yeastar.com':'Yeastar','grandstream.com':'Grandstream','yealink.com':'Yealink'}
+def official_pbx_url(url):
+    parsed=urlparse(url);host=(parsed.hostname or '').lower();path=parsed.path.lower()
+    if parsed.scheme not in ('http','https') or parsed.username or parsed.password or parsed.port not in (None,80,443):return None
+    brand=next((name for domain,name in PBX_DOMAINS.items() if host==domain or host.endswith('.'+domain)),None)
+    if not brand or path in ('','/') or re.search(r'/(blog|news|support|docs|wiki|download|category|tag)(?:/|$)',path):return None
+    if not re.search(r'(?:/products?/[^/]+|/phone-system/?$|/[^/]*(?:pbx|linkus|softphone|unified-communications)[^/]*/?$)',path):return None
+    return brand
+
+def search_pbx(query,mode):
+    if mode=='demo':return [dict(brand='演示软件品牌',model='PBX 软件演示',url='',summary='Web / App 通信软件候选，功能和部署条件待核实。',provenance='demo')]
+    key=os.getenv('TAVILY_API_KEY')
+    if not key:raise ValueError('真实搜索未配置 TAVILY_API_KEY')
+    with httpx.Client(timeout=40) as client:
+        response=client.post('https://api.tavily.com/search',headers={'Authorization':f'Bearer {key}'},json={'query':query+' PBX unified communications softphone app official product','include_domains':list(PBX_DOMAINS),'max_results':15,'search_depth':'advanced'})
+        response.raise_for_status()
+    products={}
+    for item in response.json().get('results',[]):
+        brand=official_pbx_url(item.get('url',''))
+        if not brand or not re.search(r'PBX|softphone|Linkus|phone system|unified communication',item.get('title','')+' '+item.get('content',''),re.I):continue
+        products.setdefault(item['url'],dict(brand=brand,model=item.get('title','')[:160],url=item['url'],summary=item.get('content','')[:5000],provenance='live_search',source_kind='official_software_product_page',model_verified=False,status='candidate_needs_verification'))
+    if not products:raise ValueError('未找到可核对的官方 PBX 软件产品页，请调整关键词或手动录入产品官网资料')
+    return list(products.values())

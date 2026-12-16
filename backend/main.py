@@ -9,7 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 from docx import Document
 from . import db, schemas as s, adapters
-from . import file_assets, accounts, catalog, lifecycle, work_items, knowledge_control, company_directory
+from . import file_assets, accounts, catalog, lifecycle, work_items, knowledge_control, company_directory, test_execution, release_preparation, pbx
 
 pool=ThreadPoolExecutor(max_workers=3)
 
@@ -133,7 +133,16 @@ def project(pid):
 
 def required(pid,kind):
     r=db.latest(pid,kind)
-    if not r:raise ValueError('请先完成：'+kind)
+    if not r:
+        actions={'selection':('尚未确认最终功能方案，请先在功能方案页面确认后再生成或导入 PRD。',6,'前往确认最终方案'),
+                 'proposal':('请先生成完整功能方案。',6,'前往功能方案'),
+                 'baseline':('请先选择 Premier 设计基准。',3,'前往选择设计基准'),
+                 'product_tone':('请先确认产品基调。',3,'前往确认产品基调'),
+                 'prd':('请先保存 PRD 版本。',7,'前往保存 PRD')}
+        if kind in actions:
+            message,page,label=actions[kind]
+            raise HTTPException(422,{'code':'missing_prerequisite','message':message,'action':{'page':page,'target':kind,'label':label}})
+        raise ValueError('请先完成前置业务步骤')
     return r
 
 def confirmed_tone(pid):
@@ -214,7 +223,7 @@ def agent_context(pid,u):
         if size+length>100000:continue
         selected.append(r);size+=length
         if len(selected)>=40:break
-    return {'project':project(pid),'baseline':db.latest(pid,'baseline'),'product_tone':db.latest(pid,'product_tone'),
+    return pbx.context(pid)|{'project':project(pid),'baseline':db.latest(pid,'baseline'),'product_tone':db.latest(pid,'product_tone'),
             'records':selected,'inherited_product_context':inherited,
             'scope':'当前项目、授权产品的在售记录及仍有权限的显式引用；历史材料不等于当前已确认事实'}
 
@@ -552,7 +561,7 @@ def search(pid:str,b:s.Generation,u=Depends(user)):
     def run():
         previous={r['data'].get('url'):r for r in db.rows(pid,'competitor') if r['data'].get('source_kind')=='official_product_page' and r['data'].get('url')}
         result=[]
-        for item in adapters.search(query,b.mode,direction):
+        for item in (adapters.search_pbx(query,b.mode) if pbx.is_pbx(pid) else adapters.search(query,b.mode,direction)):
             existing=previous.get(item.get('url'))
             if existing:result.append(existing)
             else:
@@ -566,7 +575,7 @@ def competitor(pid:str,b:s.Competitor,u=Depends(user)):
 @app.post('/api/projects/{pid}/competitors/{rid}/premier')
 def mark_premier(pid:str,rid:str,b:s.Generation,u=Depends(user)):
     access(pid,u,roles=['owner','product']);competitor=db.record(rid,pid,'competitor')
-    if competitor['data'].get('provenance')=='live_search' and competitor['data'].get('source_kind')!='official_product_page':
+    if competitor['data'].get('provenance')=='live_search' and competitor['data'].get('source_kind') not in (('official_product_page','official_software_product_page') if pbx.is_pbx(pid) else ('official_product_page',)):
         raise ValueError('此记录是旧版普通网页搜索结果，不能标记为 Premier；请重新搜索具体产品')
     def run():
         source=None;text=''
@@ -574,7 +583,7 @@ def mark_premier(pid:str,rid:str,b:s.Generation,u=Depends(user)):
             existing=[r for r in db.rows(pid,'source') if r['data'].get('competitor_id')==rid]
             url=competitor['data'].get('url','')
             try:
-                text=adapters.extract_product_page(url)
+                text=adapters.extract_product_page(url,adapters.official_pbx_url) if pbx.is_pbx(pid) else adapters.extract_product_page(url)
                 source=db.add(pid,'source',{'competitor_id':rid,'url':url,'text':text,'provenance':'live_extract',
                     'status':'read','locator':'Tavily Extract · 官方产品页正文','collected_at':db.now()},u['name'])
             except (ValueError,httpx.HTTPError):
@@ -986,13 +995,19 @@ def prd_text(pid,t):
     for r in db.rows(pid,'review'):
         if r['data']['target_id']==plan['id']:lines.append(f'{r["author"]} / {r["data"]["discipline"]} / {r["data"]["conclusion"]}: {r["data"]["comment"]}')
     lines+=['\n## 8. 页面流程与原型','设备状态 → 事件详情 → 配置 → 异常恢复（低保真待确认）','\n## 9. CAD 与结构约束','CAD、STEP、结构图由设计人员在专业工具中完成后上传。平台提供文件下载、可用格式预览、版本、评审及需求/硬件功能/PRD 关联；修改由设计人员完成后上传新版本。工程可制造性由研发审核。','\n## 10. 验收与未决事项','按每条需求的联合验收执行，缺少阈值、责任人与条件的条目不视为验收通过。','\n## 11. 追溯与版本',f'- Premier：{base["data"]["competitor"]["brand"]} {base["data"]["competitor"]["model"]}',f'- 已关联需求：{len(ns)} 条',f'- 已引用公司资料：{len(t.get("knowledge_ids",[]))} 项','详细对象关联保存在平台项目记录中。']
+    if pbx.is_pbx(pid):
+        scope=(pbx.profile(pid) or {}).get('data',{})
+        lines=[line.replace('CAD 与结构约束','复用平台与软件部署约束').replace('设备状态 → 事件详情 → 配置 → 异常恢复（低保真待确认）','按界面与用户流程记录定义软件交互，待产品经理核对') for line in lines]
+        lines.extend(['\n## 12. PBX 软件交付与升级','部署环境：'+scope.get('deployment','待确认'),'兼容性：'+scope.get('compatibility','待确认'),'角色权限：'+scope.get('user_roles','待确认'),'API / SIP 集成：'+scope.get('integrations','待确认'),'硬件策略：'+scope.get('hardware_strategy','reuse'),'平台依据：'+scope.get('hardware_baseline','待确认'),'升级回滚：'+scope.get('upgrade_rollback','待确认')])
+        for screen in pbx.context(pid)['software_screens']:
+            d=screen['data'];lines.extend(['### '+d['title'],'用户流程：'+d['user_flow'],'状态：'+d['states'],'权限：'+d['permissions'],'接口：'+d['api_contract'],'验收：'+d['acceptance']])
     return '\n\n'.join(lines)
 class TextResult(s.Strict):content:str=Field(min_length=100,max_length=100000)
 @app.post('/api/projects/{pid}/prd/generate')
 def gen_prd(pid:str,b:s.Generation,u=Depends(user)):
     access(pid,u,roles=['owner','product']);t=trace(pid);text=prd_text(pid,t);context=agent_context(pid,u);t['knowledge_ids']=[r['id'] for r in context['records']]
     def run():
-        content=adapters.model_json('根据全部结构化依据生成完整、可阅读的 Markdown PRD。正文使用业务名称和来源链接，不直接粘贴 JSON 或内部对象 ID；后台记录已保存追溯关联。保留未决事项，不能把演示或建议写成事实。',{'draft_from_project':text,'project_context':context},TextResult)['content'] if b.mode=='live' else text
+        content=adapters.model_json(context.get('product_line_guidance','')+'根据全部结构化依据生成完整、可阅读的 Markdown PRD。正文使用业务名称和来源链接，不直接粘贴 JSON 或内部对象 ID；后台记录已保存追溯关联。保留未决事项，不能把演示或建议写成事实。',{'draft_from_project':text,'project_context':context},TextResult)['content'] if b.mode=='live' else text
         return db.add(pid,'prd_candidate',t|{'content':content,'provenance':'model' if b.mode=='live' else 'project_template','status':'pending'},u['name'])
     return submit(pid,'生成 PRD 待合并草稿',{'mode':b.mode,**t},run,u['id'],u['roles'])
 class PRDSave(s.Strict):
@@ -1013,7 +1028,7 @@ def save_prd(pid:str,b:PRDSave,u=Depends(user)):
         t={k:(candidate['data'].get(k) if candidate else json.loads(current['data']).get(k)) for k in TRACE_KEYS} if candidate or current else trace(pid)
         if any(t.get(k)!=current_trace[k] for k in ('baseline_id','tone_id','proposal_id','need_ids')):
             raise ValueError('需求或完整功能方案已更新，请基于当前方案重新生成并保存 PRD')
-        r=db.add(pid,'prd',t|b.model_dump()|{'provenance':'human_edited','previous_id':b.base_id},u['name'],c)
+        r=db.add(pid,'prd',t|b.model_dump()|{'provenance':'human_edited','previous_id':b.base_id,'version':c.execute("SELECT count(*) FROM records WHERE project_id=? AND kind='prd'",(pid,)).fetchone()[0]+1,'document_id':(json.loads(current['data']).get('document_id') or current['id']) if current else db.uid()},u['name'],c)
     return r
 @app.get('/api/projects/{pid}/prd/{rid}/docx')
 def export_docx(pid:str,rid:str,u=Depends(user)):
@@ -1042,9 +1057,21 @@ async def import_prd(pid:str,file:UploadFile=File(...),u=Depends(user)):
         for table in d.tables:
             for row in table.rows:content+='\n'+' | '.join(c.text for c in row.cells)
     except (zipfile.BadZipFile,KeyError):raise ValueError('DOCX 文件无效')
-    current=required(pid,'prd');t={k:current['data'].get(k) for k in TRACE_KEYS}
-    r=db.add(pid,'prd_candidate',t|{'content':content,'provenance':'uploaded_docx','filename':file.filename,'base_id':current['id']},u['name'])
-    folder=db.FILES/r['id'];folder.mkdir();path=folder/'original.docx';path.write_bytes(blob);register_file(pid,r['id'],path)
+    current=db.latest(pid,'prd');t=trace(pid)
+    folder=db.FILES/db.uid();folder.mkdir();path=folder/'original.docx'
+    try:
+        path.write_bytes(blob)
+        with db.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            imported=[json.loads(row['data'])|{'id':row['id']} for row in c.execute("SELECT id,data FROM records WHERE project_id=? AND kind='prd_candidate' AND json_extract(data,'$.provenance')='uploaded_docx' ORDER BY rowid",(pid,))]
+            previous=imported[-1] if imported else None
+            r=db.add(pid,'prd_candidate',t|{'content':content,'provenance':'uploaded_docx','filename':file.filename,
+                'base_id':current['id'] if current else '', 'file_version':len(imported)+1,
+                'asset_id':(previous.get('asset_id') or previous['id']) if previous else db.uid(),
+                'previous_upload_id':previous['id'] if previous else ''},u['name'],c)
+            register_file(pid,r['id'],path,c=c)
+    except Exception:
+        shutil.rmtree(folder,ignore_errors=True);raise
     return r
 class Prototype(s.Strict):
     pages:list[dict]=Field(min_length=1,max_length=12)
@@ -1213,10 +1240,16 @@ def validation(pid:str,b:Validation,u=Depends(user)):
 def export(pid:str,u=Depends(user)):
     access(pid,u);return workspace(pid,u)
 
+from . import product_deletion, design_basis
+design_basis.register(app,user,access)
+product_deletion.register(app,user,product_access)
 accounts.register(app,user,password_hash)
 lifecycle.register(app,user,require_line,require_role,access,product_access)
 company_directory.register(app,user,access,product_access,require_line)
 work_items.register(app,user,access,product_access)
+test_execution.register(app,user,access,product_access)
+release_preparation.register(app,user,access)
+pbx.register(app,user,access)
 knowledge_control.register(app,user,access,product_access)
 
 DIST=Path(__file__).resolve().parent.parent/'frontend'/'dist'

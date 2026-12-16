@@ -6,7 +6,7 @@ from fastapi import Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from . import db, schemas as s, file_assets, catalog, adapters, accounts, knowledge_control
 
-STAGES=('requirements','positioning','scope','solution_prd','development','prototype','testing','release_readiness','release')
+STAGES=('requirements','positioning','scope','solution_prd','development','testing','release_readiness','release')
 DECISION_ROLES={'scope_approval':('product',),'technical_feasibility':('engineering',),'prd_approval':('product',),
                 'verification':('test','engineering'),'release_approval':('product','release'),'support_ready':('support',),
                 'marketing_ready':('marketing',),'sales_ready':('sales',)}
@@ -281,8 +281,11 @@ def register(app,user,require_line,require_role,access,product_access):
                     if prd and prd['data'].get('proposal_id')!=plan['id']:derived['solution_prd']='returned'
         if releases:derived['release']='completed'
         result=[]
+        from . import pbx
         for stage in STAGES:
             tracks=('software','hardware','structure') if stage=='development' else ('main',)
+            if stage=='development' and pbx.is_pbx(pid) and not pbx.hardware_change(pid):
+                tracks=tuple(t for t in tracks if t=='software' or any(e['stage']==stage and e['track']==t for e in events))
             for track in tracks:
                 history=[e for e in events if e['stage']==stage and e['track']==track]
                 current=history[-1] if history else None
@@ -292,12 +295,13 @@ def register(app,user,require_line,require_role,access,product_access):
                                'plan_end':current['plan_end'] if current else None,'actual_done':current['actual_done'] if current else None,
                                'blocker':current['blocker'] if current else '', 'reason':current['reason'] if current else '',
                                'output_ids':current['output_ids'] if current else [],'history':history})
-        return {'project_id':pid,'product_id':project['product_id'],'project_type':project['project_type'],'stages':result,'releases':releases}
+        return {'product_line': 'PBX' if pbx.is_pbx(pid) else 'PA','hardware_change':pbx.hardware_change(pid),'project_id':pid,'product_id':project['product_id'],'project_type':project['project_type'],'historical_integration_events':[e for e in events if e['stage']=='prototype'],'stages':result,'releases':releases}
 
     @app.post('/api/projects/{pid}/stages')
     def add_stage_event(pid:str,b:s.StageEvent,u=Depends(user)):
         allowed=DECISION_ROLES[b.decision] if b.decision else STAGE_ROLES[b.stage]
         access(pid,u,roles=[*allowed,*(['owner'] if 'product' in allowed else [])])
+        if b.stage=='prototype':raise ValueError('此阶段已合并到测试移交，请在测试移交记录交付信息')
         if b.decision and b.status!='completed':raise ValueError('决定须记录为已完成')
         if b.decision and DECISION_STAGES[b.decision]!=b.stage:raise ValueError('审批决定与生命周期阶段不一致')
         if b.decision:accounts.designated(pid,b.decision,u['id'])
@@ -330,7 +334,10 @@ def register(app,user,require_line,require_role,access,product_access):
         released_at=checked_date(b.released_at)
         checked_date(b.plan_release_at)
         if not b.hardware_version and not b.firmware_version:raise ValueError('请填写硬件或固件发布版本')
-        from . import main
+        from . import main, pbx
+        software_only=pbx.is_pbx(pid) and not pbx.hardware_change(pid)
+        if pbx.is_pbx(pid) and (not b.firmware_version or not pbx.profile(pid)):
+            raise ValueError('PBX 发布须填写软件版本并保存软件范围、部署兼容性和升级回滚策略')
         current_trace=main.trace(pid)  # rejects stale Premier/tone/selection
         prd=db.latest(pid,'prd')
         if not prd:raise ValueError('发布前须保存 PRD')
@@ -348,12 +355,16 @@ def register(app,user,require_line,require_role,access,product_access):
             product_id=project['product_id']
             source_version=c.execute('SELECT kind FROM release_versions WHERE id=? AND product_id=?',(project['source_version_id'],product_id)).fetchone() if project['source_version_id'] else None
             modern=project['project_type']=='new' or source_version and source_version['kind']=='formal'
-            if modern and (not b.structure_version or not b.release_scope or not b.final_file_ids):
+            if modern and ((not software_only and not b.structure_version) or not b.release_scope or not b.final_file_ids):
                 raise ValueError('正式发布须指定结构版本、发布范围和最终资料')
             for file_id in b.final_file_ids:
                 if not (c.execute('SELECT 1 FROM files WHERE id=? AND project_id=?',(file_id,pid)).fetchone() or
                         c.execute('SELECT 1 FROM product_files WHERE id=? AND product_id=?',(file_id,product_id)).fetchone()):
                     raise ValueError('最终资料不属于当前项目或产品')
+            from .release_preparation import state as preparation_state
+            preparation=preparation_state(pid)
+            if preparation['checklist'] and any(not item['completed'] for item in preparation['items']):
+                raise ValueError('发布准备清单仍有资料未由指定负责人上传')
             if modern:
                 work=[dict(r)|{'data':json.loads(r['data'])} for r in c.execute("SELECT * FROM records WHERE project_id=? AND kind='work_item' ORDER BY rowid",(pid,))]
                 current={r['id']:r for r in work if r['id'] not in {x['data'].get('previous_id') for x in work}}
@@ -361,6 +372,11 @@ def register(app,user,require_line,require_role,access,product_access):
                 review=[r for r in current.values() if r['data'].get('kind')=='release_review' and r['data'].get('status')=='completed']
                 check=[r for r in current.values() if r['data'].get('kind')=='release_check' and r['data'].get('status')=='completed']
                 if not conclusion or not check or not review:raise ValueError('正式发布须有测试结论、资料检查和发布评审记录')
+                latest_excel=next((r for r in reversed(db.rows(pid,'test_run_result'))),None)
+                if latest_excel and latest_excel['data'].get('run_mode')=='demo':
+                    raise ValueError('演示测试流程不能作为正式发布依据')
+                if latest_excel and latest_excel['data'].get('status')!='passed':
+                    raise ValueError('最新 Excel 测试结果仍有未通过测试点，不能正式发布')
                 if review[-1]['data'].get('result_id')!=conclusion[-1]['id']:raise ValueError('发布评审须引用当前测试结论')
                 if check[-1]['created_at']>review[-1]['created_at']:raise ValueError('发布检查变更后须重新完成发布评审')
                 for file_id in b.final_file_ids:
@@ -391,7 +407,7 @@ def register(app,user,require_line,require_role,access,product_access):
             previous=c.execute('SELECT id FROM release_versions WHERE product_id=? ORDER BY rowid DESC LIMIT 1',(product_id,)).fetchone()
             if b.previous_id and (not previous or previous['id']!=b.previous_id):raise HTTPException(409,'产品已有较新的发布版本')
             if project['source_version_id'] and not previous:raise ValueError('迭代项目的基线版本已失效')
-            snapshot={'prd_id':prd['id'],'design_record_ids':[r['id'] for r in approved],
+            snapshot={'software_profile_id':(pbx.profile(pid) or {}).get('id') if pbx.is_pbx(pid) else None,'release_checklist_id':preparation['checklist']['id'] if preparation['checklist'] else None,'prd_id':prd['id'],'design_record_ids':[r['id'] for r in approved],
                       'validation_ids':validation_ids,'decision_ids':{k:v['id'] for k,v in decisions.items()},
                       'baseline_id':current_trace['baseline_id'],'tone_id':current_trace['tone_id'],
                       'final_file_ids':b.final_file_ids,'release_scope':b.release_scope,'structure_version':b.structure_version,

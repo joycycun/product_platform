@@ -1,0 +1,14 @@
+const assert=require("node:assert/strict");
+const {proposalDocument:render}=require("../frontend/src/proposalDocument.js");
+const a='a'.repeat(32),b='b'.repeat(32);
+const rows=[a,b].map((id,i)=>({id,kind:'need',data:{title:'需求'+(i+1),status:'confirmed',tone_id:'tone'}}));
+const plan={id:'plan',kind:'proposal',data:{tone_id:'tone',need_ids:[a,b],features:[{name:'统一功能',need_ids:[a,b]}],document:'# 完整方案\n## 1. 产品目标\n保留目标\n## 2. 需求覆盖\n| 需求 ID | 已确认需求 | 覆盖功能 | 状态 |\n|---|---|---|---|\n| '+a+' | 需求1 | 功能1 | 已覆盖 |\n需求覆盖说明：features 中 need_ids 的并集覆盖全部需求。\n## 3. 场景\n保留场景\n'}};
+let result=render(plan,rows);
+for(const text of ['## 2. 需求关联检查','已确认需求数：2','已关联功能项数：1','未关联需求数：0','已确认需求均已关联功能项','保留目标','保留场景'])assert.ok(result.includes(text),text);
+for(const text of [a,'features','need_ids','|---','## 2. 需求覆盖'])assert.ok(!result.includes(text),text);
+plan.data.features=[{name:'仅覆盖一项',need_ids:[a]}];result=render(plan,rows);
+assert.ok(result.includes('未关联需求数：1'));assert.ok(result.includes('- 需求2：尚未关联'));assert.ok(!result.includes('- 需求1：'));assert.ok(!result.includes('已确认需求均已关联功能项'));
+plan.data.features=[{name:'待核对功能',need_ids:[a,b],requires_review:true}];result=render(plan,rows);assert.ok(result.includes('需人工确认'));assert.ok(!result.includes('已确认需求均已关联功能项'));
+plan.data.features=[{name:'统一功能',need_ids:[a,b]}];plan.data.document=plan.data.document.replace('已覆盖','待人工确认');result=render(plan,rows);assert.ok(result.includes('原方案中的关联结论仍需人工核对'));
+assert.ok(plan.data.document.includes('features 中 need_ids'));
+console.log('Proposal association checks passed: complete, missing, manual review, counts, document preservation and no internal IDs.');

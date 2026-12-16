@@ -1,1 +1,23 @@
-{"name":"product-foundry","private":true,"version":"0.1.0","type":"module","scripts":{"dev":"vite --host 127.0.0.1","build":"tsc -b && vite build","test:e2e":"playwright test"},"dependencies":{"react":"^19.0.0","react-dom":"^19.0.0","lucide-react":"^0.468.0"},"devDependencies":{"@types/react":"^19.0.0","@types/react-dom":"^19.0.0","typescript":"~5.7.2","vite":"^6.0.5","@vitejs/plugin-react":"^4.3.4","@playwright/test":"^1.49.1"}}
+{
+  "name": "product-foundry",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vite build",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "lucide-vue-next": "^0.468.0",
+    "vue": "^3.5.47"
+  },
+  "devDependencies": {
+    "@babel/parser": "^7.29.20",
+    "@playwright/test": "^1.49.1",
+    "@vitejs/plugin-vue": "^5.2.4",
+    "@vitejs/plugin-vue-jsx": "^4.2.0",
+    "prettier": "^3.10.3",
+    "vite": "^6.0.5"
+  }
+}

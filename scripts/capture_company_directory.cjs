@@ -13,7 +13,7 @@ const path=require('path');
   await page.goto(base);
   await page.locator('input[name=name]').fill(process.env.UI_TEST_USER||'knowledge-ui');
   await page.locator('input[name=password]').fill(process.env.UI_TEST_PASSWORD||'knowledge-ui-password');
-  await page.getByRole('button',{name:'保存',exact:true}).click();
+  await page.getByRole('button',{name:'登录',exact:true}).click();
   await page.getByRole('heading',{name:'工作台',exact:true}).waitFor();
   const projects=await (await page.request.get(base+'/api/projects')).json();
   const project=projects.find(item=>item.name==='演示：公司知识库整理');
