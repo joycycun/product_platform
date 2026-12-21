@@ -1,3 +1,6 @@
+import ProjectPicker from './ProjectPicker.vue';
+import PartChoices from './PartChoices.vue';
+import TechnicalReviews from './TechnicalReviews.vue';
 import { shallowRef, computed, watch, onUnmounted, onMounted, defineComponent, Fragment } from 'vue';
 import FilePicker from './FilePicker.vue';
 import { ValidationFeedback, readableError, reportValidation, validationOrigin } from './ValidationFeedback';
@@ -150,6 +153,29 @@ const App = defineComponent({
     const all = (k) => rows.value.filter((r) => r.kind === k);
     const last = (k) => all(k).at(-1);
     const path = (p) => '/projects/' + pid.value + p;
+    const baseId = shallowRef('');
+    const analysis = computed(() => ws.value?.prd_analysis);
+    const parsing = computed(() => ['queued', 'running'].includes(analysis.value?.status));
+    function loadEditor(record) {
+      if (!record || record.project_id !== pid.value) return;
+      candidate.value = record;
+      draft.value = record.data.content;
+      baseId.value = last('prd')?.id || '';
+      diff.value = '';
+    }
+    const reviewDoc = computed(() => ({
+      content: draft.value,
+      candidate_id: candidate.value?.id || '',
+      base_id: baseId.value,
+      mode: mode.value,
+    }));
+    const changed = computed(() => !last('prd') || draft.value.trim() !== last('prd').data.content.trim());
+    const approvedVersion = computed(() => all('prd').findIndex((r) => r.id === analysis.value?.prd_id) + 1);
+    async function parseApproved() {
+      await act(async () => {
+        await api(path('/prd/' + analysis.value.prd_id + '/parse'), { mode: mode.value });
+      });
+    }
     const needsJob = computed(() => ws.value?.jobs?.find((j) => j.kind === '需求提取与软硬件拆解'));
     const scopedRoles = computed(() =>
       pid.value ? ws.value?.business_roles || [] : user.value?.roles?.includes('product') ? user.value.roles : [],
@@ -440,8 +466,7 @@ const App = defineComponent({
     const selectedPlanStale = computed(
       () =>
         !!selectedPlan.value &&
-        (all('proposal').some((r) => r.data.supersedes === selectedPlan.value.id) ||
-          selectedPlan.value.data.tone_id !== last('product_tone')?.id ||
+        (selectedPlan.value.data.tone_id !== last('product_tone')?.id ||
           selectedNeedIds.value !== activeNeedIds.value ||
           !allNeedsConfirmed.value ||
           (selectedFeedbackIds.value
@@ -539,6 +564,8 @@ const App = defineComponent({
             ws.value = undefined;
             draft.value = '';
             candidate.value = undefined;
+            baseId.value = '';
+            diff.value = '';
             refresh();
           }
         },
@@ -550,7 +577,11 @@ const App = defineComponent({
       watch(
         [() => pid.value, () => ws.value?.jobs],
         (_, __, onCleanup) => {
-          if (!pid.value || !ws.value?.jobs?.some((j) => ['queued', 'running'].includes(j.status))) return;
+          if (
+            !pid.value ||
+            (!parsing.value && !ws.value?.jobs?.some((j) => ['queued', 'running'].includes(j.status)))
+          )
+            return;
           const timer = setInterval(() => refresh(pid.value).catch(() => {}), 1500);
           onCleanup(() => clearInterval(timer));
         },
@@ -585,11 +616,8 @@ const App = defineComponent({
       watch(
         [() => ws.value?.records],
         () => {
-          const newest = rows.value.filter((r) => r.kind === 'prd_candidate').at(-1);
-          if (newest && !candidate.value && !draft.value) {
-            candidate.value = newest;
-            draft.value = readableDocument(newest.data.content);
-          }
+          const newest = rows.value.filter((r) => ['prd', 'prd_candidate'].includes(r.kind)).at(-1);
+          if (newest && !candidate.value && !draft.value) loadEditor(newest);
         },
         {
           immediate: true,
@@ -709,26 +737,10 @@ const App = defineComponent({
             <label class="workspace-label" for="project-switch">
               当前工作空间
             </label>
-            <div class="project-switch">
-              <NavigationIcon index={1} size={17} />
-              <select
-                id="project-switch"
-                aria-label="选择项目"
-                value={pid.value}
-                onChange={(e) => {
-                  pid.value = e.target.value;
-                  mobileNav.value = false;
-                }}
-              >
-                <option value="">选择项目</option>
-                {projects.value.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown size={14} aria-hidden="true" />
-            </div>
+            <ProjectPicker projects={projects.value} selected={pid.value} onChoose={(id) => {
+              pid.value = id;
+              mobileNav.value = false;
+            }} />
             <nav aria-label="主菜单">
               {navigation.value.map(({ group, index, pages }) => (
                 <Fragment key={group.label}>
@@ -1568,7 +1580,50 @@ const App = defineComponent({
               {pid.value && tab.value === 7 && (
                 <>
                   <span data-error-fallback="prd" tabIndex={-1} />
-                  {candidate.value && (
+                  {analysis.value && (
+                    <article class="prd-analysis" role="status">
+                      <h3>已批准 PRD v{approvedVersion.value}</h3>
+                      <a href={'/api' + path('/prd/' + analysis.value.prd_id + '/docx')}>下载已批准版本</a>
+                      {changed.value && draft.value.trim() && (
+                        <p class="notice">编辑区有尚未批准的内容。以下解析状态仅对应上方已批准版本。</p>
+                      )}
+                      {parsing.value && <p>正在解析已批准的 PRD 并生成研发草案…</p>}
+                      {analysis.value.status === 'completed' && (
+                        <p>
+                          解析完成，生成研发草案 <b>{analysis.value.count}</b> 条
+                          {analysis.value.mode === 'demo' && <span class="badge">演示</span>}
+                        </p>
+                      )}
+                      {analysis.value.status === 'failed' && (
+                        <p class="error">PRD 已保存，解析失败。{analysis.value.error}</p>
+                      )}
+                      {!analysis.value.status && <p>该批准版本尚未启动自动解析。</p>}
+                      {analysis.value.can_manage &&
+                        !parsing.value &&
+                        (analysis.value.status !== 'completed' ||
+                          (analysis.value.mode === 'demo' && mode.value === 'live')) && (
+                          <button disabled={busy.value} onClick={parseApproved}>
+                            解析已批准的 PRD
+                          </button>
+                        )}
+                      {analysis.value.status === 'completed' &&
+                        analysis.value.can_manage &&
+                        navigation.value.some((g) => g.pages.some((p) => p.id === 15)) && (
+                          <button onClick={() => (tab.value = 15)}>查看研发草案</button>
+                        )}
+                      {!analysis.value.scope_approved && (
+                        <p>
+                          分配任务前还需确认需求范围。
+                          {scopedRoles.value.includes('product') && (
+                            <button class="secondary" onClick={() => (tab.value = 34)}>
+                              前往确认范围
+                            </button>
+                          )}
+                        </p>
+                      )}
+                    </article>
+                  )}
+                  {candidate.value && candidate.value.id !== last('prd')?.id && (
                     <>
                       <button
                         onClick={() =>
@@ -1588,20 +1643,6 @@ const App = defineComponent({
                     <article hidden={!scopedRoles.value.includes('product')}>
                       <h3>添加 PRD 候选</h3>
                       {scopedRoles.value.includes('product') && (
-                        <button
-                          disabled={busy.value}
-                          onClick={async () => {
-                            const r = await gen('/prd/generate');
-                            if (r) {
-                              candidate.value = r;
-                              draft.value = readableDocument(r.data.content);
-                            }
-                          }}
-                        >
-                          从项目生成 PRD 候选
-                        </button>
-                      )}
-                      {scopedRoles.value.includes('product') && (
                         <label class="upload">
                           导入 DOCX 为待合并候选
                           <FilePicker
@@ -1615,8 +1656,7 @@ const App = defineComponent({
                                 b.append('file', f);
                                 act(() => api(path('/prd/import'), b)).then((r) => {
                                   if (r) {
-                                    candidate.value = r;
-                                    draft.value = readableDocument(r.data.content);
+                                    loadEditor(r);
                                   }
                                 });
                               }
@@ -1633,6 +1673,29 @@ const App = defineComponent({
                     </article>
                     <article>
                       <h3>可编辑候选 · 保存前对照左侧</h3>
+                      <label>
+                        编辑来源
+                        <select
+                          value={candidate.value?.id || ''}
+                          onChange={(e) => loadEditor(rows.value.find((r) => r.id === e.target.value))}
+                        >
+                          {!candidate.value && <option value="">手动编写</option>}
+                          {rows.value
+                            .filter((r) => ['prd', 'prd_candidate'].includes(r.kind))
+                            .slice()
+                            .reverse()
+                            .map((r) => (
+                              <option key={r.id} value={r.id}>
+                                {r.kind === 'prd' ? '保存版本' : '候选稿'}{' '}
+                                {r.kind === 'prd' ? 'v' + (all('prd').indexOf(r) + 1) : ''} ·{' '}
+                                {r.created_at.slice(0, 16).replace('T', ' ')} · {r.data.content.length}
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+                      {changed.value && draft.value.trim() && (
+                        <p class="notice">编辑区内容尚未保存，批准时将创建新版本。</p>
+                      )}
                       <textarea
                         data-field="content"
                         aria-label="PRD 文档内容"
@@ -1643,15 +1706,17 @@ const App = defineComponent({
                       {scopedRoles.value.includes('product') && (
                         <button
                           data-error-target="prd"
-                          onClick={() =>
-                            post('/prd', {
+                          disabled={busy.value || !draft.value.trim()}
+                          onClick={async () => {
+                            const saved = await post('/prd', {
                               content: draft.value,
                               candidate_id: candidate.value?.id || '',
-                              base_id: last('prd')?.id || '',
+                              base_id: baseId.value,
                               note: '人工比较并保存',
                               status: 'draft',
-                            })
-                          }
+                            });
+                            if (saved) loadEditor(saved);
+                          }}
                         >
                           保存新草稿版本
                         </button>
@@ -1676,10 +1741,10 @@ const App = defineComponent({
                                 PRD v{all('prd').findIndex((v) => v.id === r.id) + 1} · {r.author} ·{' '}
                                 {r.created_at.slice(0, 16)} · {r.data.note}
                               </p>
+                              <a href={'/api' + path('/prd/' + r.id + '/docx')}>下载 DOCX</a>
                               <button
                                 onClick={() => {
-                                  candidate.value = r;
-                                  draft.value = readableDocument(r.data.content);
+                                  loadEditor(r);
                                 }}
                               >
                                 载入此版本编辑 / 恢复
@@ -1754,20 +1819,35 @@ const App = defineComponent({
               {pid.value &&
                 tab.value === 15 &&
                 scopedRoles.value.includes('contractor') &&
-                !scopedRoles.value.includes('engineering') && (
+                !scopedRoles.value.includes('engineering') &&
+                !scopedRoles.value.includes('product') && (
                   <ContractorWorkspace pid={pid.value} rows={rows.value} request={api} refresh={() => refresh()} />
                 )}
+              {pid.value && tab.value === 48 && (
+                <>
+                  <PartChoices key={pid.value} pid={pid.value} request={api} mode={mode.value} />
+                  <details>
+                    <summary>手动候选部件与历史评估</summary>
+                    <ProjectWorkArea pid={pid.value} kind="component_assessment" rows={rows.value}
+                      roles={scopedRoles.value} userName={user.value.name} request={api}
+                      refresh={() => refresh()} title="部件评估" line={line.value} />
+                  </details>
+                </>
+              )}
               {pid.value &&
-                workAreaKinds[tab.value] &&
+                ![16,48].includes(tab.value) && workAreaKinds[tab.value] &&
                 !(
                   tab.value === 15 &&
                   scopedRoles.value.includes('contractor') &&
-                  !scopedRoles.value.includes('engineering')
+                  !scopedRoles.value.includes('engineering') &&
+                  !scopedRoles.value.includes('product')
                 ) && (
                   <ProjectWorkArea
                     key={pid.value + '-' + tab.value}
                     pid={pid.value}
                     kind={workAreaKinds[tab.value]}
+                    analysis={analysis.value}
+                    mode={mode.value}
                     title={pageTitle.value[tab.value]}
                     line={line.value}
                     rows={rows.value}
@@ -1777,6 +1857,7 @@ const App = defineComponent({
                     refresh={() => refresh()}
                   />
                 )}
+              {pid.value && tab.value === 16 && <TechnicalReviews refresh={() => refresh()} key={pid.value} pid={pid.value} request={api} />}
               {pid.value && tab.value === 41 && (
                 <ProjectWorkArea
                   key={pid.value + '-handoff-review'}
@@ -1822,6 +1903,9 @@ const App = defineComponent({
                   request={api}
                   refresh={() => refresh()}
                   stage="solution_prd"
+                  key={pid.value + '-prd'}
+                  prd={reviewDoc.value}
+                  onApproved={loadEditor}
                   decision="prd_approval"
                   title="PRD 人工批准"
                 />
@@ -1894,15 +1978,6 @@ const App = defineComponent({
               )}
               {pid.value && tab.value === 23 && (
                 <>
-                  <article>
-                    <h3>已有评审记录</h3>
-                    {all('review').map((r) => (
-                      <p key={r.id}>
-                        {r.created_at.slice(0, 16)} · {r.author} · {r.data.discipline} · {r.data.conclusion} ·{' '}
-                        {r.data.comment}
-                      </p>
-                    ))}
-                  </article>
                   <ProjectWorkArea
                     key={pid.value + '-release-review'}
                     pid={pid.value}
@@ -1928,6 +2003,8 @@ const App = defineComponent({
               )}
               {pid.value && tab.value === 24 && (
                 <ReleasePanel
+                  availableTabs={navigation.value.flatMap(g=>g.pages.map(p=>p.id))}
+                  onNavigate={id=>tab.value=id}
                   line={line.value}
                   pid={pid.value}
                   rows={rows.value}

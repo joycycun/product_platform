@@ -9,6 +9,16 @@ from backend.main import app
 from backend import db
 import pytest
 
+def upload_prd(c,root):
+    from io import BytesIO
+    from docx import Document
+    document=Document()
+    document.add_paragraph('人工上传 PRD。客户反馈与设计参考。广播结束后自动恢复音乐。')
+    buffer=BytesIO();document.save(buffer)
+    response=c.post(root+'/prd/import',files={'file':('PRD.docx',buffer.getvalue(),'application/vnd.openxmlformats-officedocument.wordprocessingml.document')})
+    assert response.status_code==200,response.text
+    return response.json()
+
 @pytest.fixture(autouse=True)
 def reset_bootstrap_grants():
     # Other tests may grant the bootstrap admin two product lines. Keep the
@@ -141,7 +151,8 @@ def test_complete_workflow():
         selected=proposals[0]
         post(root+'/reviews',{'target_id':selected['id'],'discipline':'工程','conclusion':'通过','comment':'测试方案通过，工程文件另行评审'})
         selection=post(root+'/proposals/'+selected['id']+'/select')
-        candidate=job(selection['next_job'])
+        assert 'next_job' not in selection
+        candidate=upload_prd(c,root)
         assert '"profile_id"' not in candidate['data']['content']
         assert '"competitor_id"' not in candidate['data']['content']
         assert '客户反馈与设计参考' in candidate['data']['content']
@@ -172,7 +183,7 @@ def test_complete_workflow():
         changed_tone=post(root+'/product-tones',tone_body(base['id'])|{'core_value':'更清晰的广播体验'})
         assert changed_tone['data']['previous_id']==tone['id']
         post(root+'/proposals/'+selected['id']+'/select',code=422)
-        post(root+'/prd/generate',{'mode':'demo'},422)
+        post(root+'/prd/generate',{'mode':'demo'},410)
         assert db.record(prd['id'],pid)['data']['tone_id']==tone['id']
         post(root+'/baselines',{'competitor_id':comp['id'],'reason':'更新参考资料'})
         assert db.record(prd['id'],pid)['data']['baseline_id']==base['id']
@@ -466,11 +477,12 @@ def test_new_feedback_reopens_needs_and_requires_new_plan_and_prd():
         first=job(post(root+'/proposals/generate',{'mode':'demo'}))[0]
         post(root+'/reviews',{'target_id':first['id'],'discipline':'产品','conclusion':'通过','comment':'已评审全部需求'})
         selected=post(root+'/proposals/'+first['id']+'/select')
-        candidate=job(selected['next_job'])
+        assert 'next_job' not in selected
+        candidate=upload_prd(c,root)
         saved=post(root+'/prd',{'candidate_id':candidate['id'],'content':candidate['data']['content'],'note':'初版确认'})
         feedback=post(root+'/feedback',{'quote':'客户希望广播结束后自动恢复音乐','source':'测试访谈','provenance':'demo'})
         post(root+'/proposals/'+first['id']+'/select',code=422)
-        post(root+'/prd/generate',{'mode':'demo'},422)
+        post(root+'/prd/generate',{'mode':'demo'},410)
         post(root+'/prd',{'base_id':saved['id'],'candidate_id':candidate['id'],'content':candidate['data']['content'],'note':'旧草稿'},422)
         pending=job(feedback['next_job'])
         assert any(feedback['id'] in n['data']['feedback_ids'] for n in pending)
@@ -482,12 +494,13 @@ def test_new_feedback_reopens_needs_and_requires_new_plan_and_prd():
         assert all(n['data']['title'] in new['data']['document'] for n in current)
         post(root+'/reviews',{'target_id':new['id'],'discipline':'产品','conclusion':'通过','comment':'新增反馈已纳入完整方案'})
         updated=post(root+'/proposals/'+new['id']+'/select')
-        refreshed=job(updated['next_job'])
+        assert 'next_job' not in updated
+        refreshed=upload_prd(c,root)
         assert '自动恢复音乐' in refreshed['data']['content']
         assert db.record(saved['id'],pid)['data']['proposal_id']==first['id']
         manual=post(root+'/needs',{'title':'断电恢复','description':'恢复供电后继续广播','feedback_ids':[],
             'allocation':{'software':'状态恢复','hardware':'供电监测','interface':'状态回报','acceptance':'断电重启测试'}})
-        post(root+'/prd/generate',{'mode':'demo'},422)
+        post(root+'/prd/generate',{'mode':'demo'},410)
         confirm(manual)
         post(root+'/proposals/'+new['id']+'/select',code=422)
         third=job(post(root+'/proposals/generate',{'mode':'demo'}))[0]
@@ -514,7 +527,8 @@ def test_company_directory_groups_legacy_sources_and_respects_project_access():
         with TestClient(app) as viewer:
             viewer.post('/api/auth/login',json={'name':'knowledge-scoped-viewer','password':'viewer-password'})
             scoped=viewer.get('/api/company-directory/'+one[0]['id']).json()
-            assert len(scoped['documents'])==1 and scoped['documents'][0]['scope_id']==first
+            assert all(d['scope_type']=='product' or d['scope_id']==first for d in scoped['documents'])
+            assert any(d['scope_id']==first for d in scoped['documents'])
             assert viewer.post('/api/company-directory/'+one[0]['id']+'/facts/'+scoped['documents'][0]['facts'][0]['id']+'/review',json={'status':'verified'}).status_code in (403,404)
 
 def test_company_directory_component_datasheet_review_and_reference(monkeypatch):
@@ -559,6 +573,8 @@ def test_company_directory_component_datasheet_review_and_reference(monkeypatch)
         control=c.post('/api/knowledge/'+doc['id']+'/controls',json={'status':'verified','ai_allowed':False,'allowed_roles':['product'],
             'owner':'资料责任人','reason':'已核对原文功率'})
         assert control.status_code==200,control.text
+        highlights=f"/api/company-directory/{mid}/documents/{doc['id']}/highlights"
+        assert c.post(highlights).status_code==403
         referenced=c.post(f'/api/company-directory/{mid}/references',json={'project_id':pid,'document_id':doc['id'],
             'component_id':part['id'],'conditions':'已核对后用于选型'})
         assert referenced.status_code==200,referenced.text
@@ -574,6 +590,19 @@ def test_company_directory_component_datasheet_review_and_reference(monkeypatch)
         eligible=company_directory.authorized_catalogs(user,access,product_access)
         approved=next(row for row in eligible if row['id']==doc['id'])
         assert approved['data']['products'][0]['components'][0]['attributes'][0]['value']=='8W'
+        calls=[]
+        def summarize(task,context,schema):
+            calls.append(context)
+            assert [f['id'] for f in context['facts']]==[fact['id']]
+            return {'points':[{'text':'额定功率为 8W','fact_ids':[fact['id']]}]}
+        with monkeypatch.context() as summary_mock:
+            summary_mock.setattr(adapters,'model_json',summarize)
+            first=c.post(highlights)
+            assert first.status_code==200 and first.json()['points'][0]['text']=='额定功率为 8W'
+            assert c.post(highlights).json()==first.json() and len(calls)==1
+            review_path=f"/api/company-directory/{mid}/facts/{fact['id']}/review"
+            assert c.post(review_path,json={'status':'rejected'}).status_code==200
+            assert c.post(highlights).json()=={'points':[]}
         assert c.get('/api/company-documents/'+doc['id']).content.startswith(b'%PDF')
         updated=c.post(f'/api/company-directory/{mid}/documents',files={'file':('SP-8-v2.txt',b'SP-8 rated power 8W. Version two.')},
             data={'project_id':pid,'component_id':part['id'],'previous_id':doc['id']})

@@ -93,8 +93,7 @@ def product_access(product_id,u,write=False,roles=None):
         member=c.execute('SELECT role FROM product_members WHERE product_id=? AND user_id=?',(product_id,u['id'])).fetchone()
         project=c.execute('SELECT 1 FROM projects p JOIN members m ON m.project_id=p.id WHERE p.product_id=? AND m.user_id=?',(product_id,u['id'])).fetchone()
         line_granted=c.execute('SELECT 1 FROM line_grants WHERE user_id=? AND line=?',(u['id'],product['line'])).fetchone() if product else None
-    if not product or not (member or project):raise HTTPException(404,'产品不存在或无访问权限')
-    if set(u['roles'])=={'contractor'} and not member:raise HTTPException(404,'产品不存在或无访问权限')
+    if not product:raise HTTPException(404,'产品不存在或无访问权限')
     require_line(u,product['line'])
     if not line_granted:raise HTTPException(404,'产品不存在或无访问权限')
     if write:require_role(u,*(roles or ('product','engineering','sales','marketing','support','test','release')))
@@ -152,7 +151,8 @@ def confirmed_tone(pid):
 
 def check_plan(pid,plan):
     tone=confirmed_tone(pid)
-    if any(r['data'].get('supersedes')==plan['id'] for r in db.rows(pid,'proposal')):
+    selected=db.latest(pid,'selection')
+    if (not selected or selected['data']['proposal_id']!=plan['id']) and any(r['data'].get('supersedes')==plan['id'] for r in db.rows(pid,'proposal')):
         raise ValueError('完整功能方案已有修订版本，请评审并选择最新版本')
     if plan['data']['baseline_id']!=tone['data']['baseline_id'] or plan['data'].get('tone_id')!=tone['id']:
         raise ValueError('方案未关联当前 premier 和产品基调，请重新评审方案')
@@ -285,9 +285,19 @@ def register_file(pid,rid,path,mime=None,c=None):
         with db.connect() as conn:insert(conn)
     return {'id':fid,'name':path.name,'url':'/api/files/'+fid}
 
-def submit(pid,kind,inputs,fn,actor_id=None,actor_roles=()):
+def submit(pid,kind,inputs,fn,actor_id=None,actor_roles=(),reuse=False,active_only=False):
     jid=db.uid()
     with db.connect() as c:
+        if active_only:
+            c.execute('BEGIN IMMEDIATE')
+            job=c.execute("""SELECT id FROM jobs WHERE project_id=? AND kind=? AND input=? AND status IN ('queued','running')""",(pid,kind,json.dumps(inputs,ensure_ascii=False))).fetchone()
+            if job:return {'job_id':job[0]}
+        elif reuse:
+            c.execute('BEGIN IMMEDIATE')
+            job=c.execute('''SELECT id FROM jobs WHERE project_id=? AND kind=? AND input=?
+                AND status IN ('queued','running','completed') ORDER BY rowid DESC LIMIT 1''',
+                (pid,kind,json.dumps(inputs,ensure_ascii=False))).fetchone()
+            if job:return {'job_id':job['id']}
         inserted=c.execute('INSERT INTO jobs SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM projects WHERE id=?)',
             (jid,pid,kind,'queued',json.dumps(inputs,ensure_ascii=False),None,None,db.now(),None,pid))
         if inserted.rowcount!=1:raise ValueError('项目已删除，无法创建任务')
@@ -309,7 +319,10 @@ def submit(pid,kind,inputs,fn,actor_id=None,actor_roles=()):
             with db.connect() as c:c.execute("UPDATE jobs SET status='completed',result=?,finished_at=? WHERE id=?",(json.dumps(result,ensure_ascii=False),db.now(),jid))
         except Exception as e:
             if isinstance(e,httpx.HTTPStatusError):message=f'外部服务返回 HTTP {e.response.status_code}；请检查凭据、配额或页面访问权限'
-            elif isinstance(e,httpx.RequestError):message='外部服务连接失败或超时；请检查网络与配置'
+            elif isinstance(e,httpx.ReadTimeout):message='模型服务响应超时，完整文档尚未生成；请稍后重试，或调整 MODEL_READ_TIMEOUT_SECONDS 等待时间'
+            elif isinstance(e,httpx.ConnectTimeout):message='连接外部服务超时，请检查服务地址和网络连接'
+            elif isinstance(e,httpx.RemoteProtocolError):message='外部服务在返回完整响应前断开连接（RemoteProtocolError），请稍后重试或检查模型服务网关'
+            elif isinstance(e,httpx.RequestError):message=f'外部服务连接失败（{type(e).__name__}），请检查模型服务或代理连接'
             else:message=str(e)[:1200]
             with db.connect() as c:c.execute("UPDATE jobs SET status='failed',error=?,finished_at=? WHERE id=?",(message,db.now(),jid))
         finally:db.job_actor.reset(token);db.job_roles.reset(roles_token)
@@ -346,8 +359,8 @@ def status(u=Depends(user)):return adapters.config()
 @app.get('/api/projects')
 def projects(u=Depends(user)):
     line=require_line(u)
-    with db.connect() as c:rows=[dict(r) for r in c.execute('SELECT p.*,m.role FROM projects p JOIN members m ON m.project_id=p.id WHERE m.user_id=? AND p.product_line=? ORDER BY p.rowid DESC',(u['id'],line))]
-    return [{key:r[key] for key in ('id','name','product_line','project_type','role')} for r in rows] if set(u['roles'])=={'contractor'} else rows
+    with db.connect() as c:rows=[dict(r) for r in c.execute("SELECT p.*,m.role,coalesce(product.model,'') AS product_model FROM projects p LEFT JOIN products product ON product.id=p.product_id AND product.line=p.product_line JOIN members m ON m.project_id=p.id WHERE m.user_id=? AND p.product_line=? ORDER BY p.rowid DESC",(u['id'],line))]
+    return [{key:r[key] for key in ('id','name','product_line','project_type','role','product_model')} for r in rows] if set(u['roles'])=={'contractor'} else rows
 @app.post('/api/projects')
 def new_project(body:s.Project,u=Depends(user)):
     require_line(u,body.product_line);require_role(u,'product')
@@ -475,7 +488,19 @@ def workspace(pid:str,u=Depends(user)):
     if scope is not None:
         project_view={key:project_view[key] for key in ('id','name','product_line','project_type')}
         matches=[];jobs=[];members=[]
-    return {'project':project_view,'role':role,'business_roles':[r for r in u['roles'] if r in permitted],
+    analysis=None
+    if scope is None and any(r['kind']=='prd' for r in visible_records):
+        with db.connect() as c:
+            prd=design_basis.approved_prd(pid,c)
+            if prd:
+                job=c.execute('''SELECT id,status,error,result,input FROM jobs WHERE project_id=? AND kind=?
+                    AND json_extract(input,'$.prd_id')=? ORDER BY rowid DESC LIMIT 1''',
+                    (pid,engineering_drafts.PARSE_JOB,prd['id'])).fetchone()
+                analysis={'prd_id':prd['id'],'can_manage':engineering_drafts.managers(c,pid,u),
+                          'scope_approved':bool(c.execute("SELECT 1 FROM stage_events WHERE project_id=? AND decision='scope_approval' AND status='completed'",(pid,)).fetchone())}
+                if job:analysis.update(status=job['status'],error=job['error'],mode=json.loads(job['input'])['mode'],
+                                       count=json.loads(job['result'] or '{}').get('count'))
+    return {'project':project_view,'role':role,'prd_analysis':analysis,'business_roles':[r for r in u['roles'] if r in permitted],
             'records':visible_records,'matches':matches,'jobs':jobs,'members':members}
 @app.get('/api/projects/{pid}/participants')
 def participants(pid:str,u=Depends(user)):
@@ -915,8 +940,6 @@ def gen_proposals(pid:str,b:s.Generation,u=Depends(user)):
         allowed={n['id'] for n in ns}
         p=result[0]
         if len(p['document'].strip())<100:raise ValueError('AI 未返回完整功能方案文档，请重新生成')
-        if any(n['data']['title'] not in p['document'] for n in ns):
-            raise ValueError('完整功能方案文档须逐项列明全部已确认需求标题')
         covered={nid for feature in p['features'] for nid in feature['need_ids']}
         if covered!=allowed:raise ValueError('完整功能方案必须覆盖全部且仅覆盖当前已确认需求')
         p['component_recommendations']=catalog.validated_recommendations(p,catalogs)
@@ -952,7 +975,6 @@ def select(pid:str,rid:str,u=Depends(user)):
     if any(r['data']['conclusion']=='否决' for r in {r['data']['discipline']:r for r in reviews}.values()):raise ValueError('该方案仍有专业评审为否决，请先解决对应评审')
     if not any(r['data']['conclusion']=='通过' for r in reviews):raise ValueError('至少需要一条通过评审，才可确认最终方案')
     selection=db.add(pid,'selection',{'proposal_id':rid,'status':'product_confirmed','confirmed_by':u['name'],'review_ids':[r['id'] for r in reviews]},u['name'])
-    selection['next_job']=gen_prd(pid,s.Generation(mode=confirmed_tone(pid)['data'].get('generation_mode','live')),u)
     return selection
 
 PROFILE_LABELS={'industry':'行业','scenario':'使用场景','region':'地区','scale':'客户规模','buyer':'采购角色','needs':'关键需求','budget':'预算范围','exclusions':'排除条件'}
@@ -1005,11 +1027,8 @@ def prd_text(pid,t):
 class TextResult(s.Strict):content:str=Field(min_length=100,max_length=100000)
 @app.post('/api/projects/{pid}/prd/generate')
 def gen_prd(pid:str,b:s.Generation,u=Depends(user)):
-    access(pid,u,roles=['owner','product']);t=trace(pid);text=prd_text(pid,t);context=agent_context(pid,u);t['knowledge_ids']=[r['id'] for r in context['records']]
-    def run():
-        content=adapters.model_json(context.get('product_line_guidance','')+'根据全部结构化依据生成完整、可阅读的 Markdown PRD。正文使用业务名称和来源链接，不直接粘贴 JSON 或内部对象 ID；后台记录已保存追溯关联。保留未决事项，不能把演示或建议写成事实。',{'draft_from_project':text,'project_context':context},TextResult)['content'] if b.mode=='live' else text
-        return db.add(pid,'prd_candidate',t|{'content':content,'provenance':'model' if b.mode=='live' else 'project_template','status':'pending'},u['name'])
-    return submit(pid,'生成 PRD 待合并草稿',{'mode':b.mode,**t},run,u['id'],u['roles'])
+    access(pid,u,roles=['owner','product'])
+    raise HTTPException(410,'PRD 模型生成已停用，请手动上传 PRD 文件')
 class PRDSave(s.Strict):
     content:str=Field(min_length=1,max_length=200000)
     base_id:str=''
@@ -1018,18 +1037,36 @@ class PRDSave(s.Strict):
     status:str=Field(default='draft',pattern='^(draft|released)$')
 @app.post('/api/projects/{pid}/prd')
 def save_prd(pid:str,b:PRDSave,u=Depends(user)):
-    access(pid,u,roles=['owner','product']);candidate=db.record(b.candidate_id,pid) if b.candidate_id else None
-    if candidate and candidate['kind'] not in ('prd_candidate','prd'):raise ValueError('无效 PRD 候选')
-    current_trace=trace(pid)
+    access(pid,u,roles=['owner','product'])
     with db.connect() as c:
         c.execute('BEGIN IMMEDIATE')
-        current=c.execute("SELECT id,data FROM records WHERE project_id=? AND kind='prd' ORDER BY rowid DESC LIMIT 1",(pid,)).fetchone()
-        if (current['id'] if current else '')!=b.base_id:raise HTTPException(409,'文档已被更新，请刷新并比较最新版本')
-        t={k:(candidate['data'].get(k) if candidate else json.loads(current['data']).get(k)) for k in TRACE_KEYS} if candidate or current else trace(pid)
-        if any(t.get(k)!=current_trace[k] for k in ('baseline_id','tone_id','proposal_id','need_ids')):
-            raise ValueError('需求或完整功能方案已更新，请基于当前方案重新生成并保存 PRD')
-        r=db.add(pid,'prd',t|b.model_dump()|{'provenance':'human_edited','previous_id':b.base_id,'version':c.execute("SELECT count(*) FROM records WHERE project_id=? AND kind='prd'",(pid,)).fetchone()[0]+1,'document_id':(json.loads(current['data']).get('document_id') or current['id']) if current else db.uid()},u['name'],c)
-    return r
+        return persist_prd(c,pid,b,u)
+
+
+def persist_prd(c,pid,b,u,approve=False):
+    current=db.latest(pid,'prd')
+    if (current['id'] if current else '')!=b.base_id:
+        raise HTTPException(409,'文档已被更新，请刷新并比较最新版本')
+    candidate=db.record(b.candidate_id,pid) if b.candidate_id else None
+    if candidate and candidate['kind'] not in ('prd_candidate','prd'):
+        raise ValueError('无效 PRD 候选')
+    current_trace=trace(pid)
+    source=candidate or current
+    t={k:source['data'].get(k) for k in TRACE_KEYS} if source else current_trace
+    keys=('baseline_id','tone_id','proposal_id')
+    t['need_ids']=sorted(t.get('need_ids') or [])
+    if t['need_ids']!=current_trace['need_ids'] or any(t.get(k)!=current_trace[k] for k in keys):
+        raise ValueError('需求或完整功能方案已更新，请基于当前方案重新生成并保存 PRD')
+    if (approve and current and current['data']['content'].strip()==b.content
+            and sorted(current['data'].get('need_ids') or [])==t['need_ids']
+            and all(current['data'].get(k)==t[k] for k in keys)):
+        return current
+    version=c.execute("SELECT count(*) FROM records WHERE project_id=? AND kind='prd'",(pid,)).fetchone()[0]+1
+    document_id=(current['data'].get('document_id') or current['id']) if current else db.uid()
+    return db.add(pid,'prd',t|b.model_dump()|{'status':'approved' if approve else b.status,'provenance':'human_edited','previous_id':b.base_id,
+                  'version':version,'document_id':document_id},u['name'],c)
+
+
 @app.get('/api/projects/{pid}/prd/{rid}/docx')
 def export_docx(pid:str,rid:str,u=Depends(user)):
     access(pid,u);r=db.record(rid,pid,'prd');folder=db.FILES/rid;folder.mkdir(exist_ok=True);p=folder/'PRD.docx'
@@ -1240,7 +1277,10 @@ def validation(pid:str,b:Validation,u=Depends(user)):
 def export(pid:str,u=Depends(user)):
     access(pid,u);return workspace(pid,u)
 
-from . import product_deletion, design_basis
+from . import product_deletion, design_basis, engineering_drafts, technical_reviews, part_choices
+part_choices.register(app,user,access)
+technical_reviews.register(app,user,access)
+engineering_drafts.register(app,user,access,trace)
 design_basis.register(app,user,access)
 product_deletion.register(app,user,product_access)
 accounts.register(app,user,password_hash)

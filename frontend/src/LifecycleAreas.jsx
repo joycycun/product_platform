@@ -1,4 +1,7 @@
-import { shallowRef, watch, computed, onMounted, defineComponent } from 'vue';
+import EngineeringDrafts from './EngineeringDrafts.vue';
+import TaskSource from './TaskSource.vue';
+import { trackNames } from './engineeringTasks';
+import { nextTick, shallowRef, watch, computed, onMounted, defineComponent } from 'vue';
 import { interfaceLanguage } from './i18n';
 import FilePicker from './FilePicker.vue';
 import {
@@ -81,7 +84,10 @@ const historyFor = (row, rows) => {
 };
 function ModuleFields({ kind, editing, rows, catalogs, line }) {
   const data = editing?.data || {};
-  const items = (name) => rows.filter((row) => row.kind === 'work_item' && row.data.kind === name);
+  const items = (name) =>
+    current(rows.filter((row) => row.kind === 'work_item' && row.data.kind === name))
+      .filter((r) => name !== 'test_conclusion' || r.data.status === 'completed')
+      .reverse();
   const link = (name, title, kindName, required = true) => (
     <label key={name}>
       {title}
@@ -89,7 +95,7 @@ function ModuleFields({ kind, editing, rows, catalogs, line }) {
         <option value="">请选择</option>
         {items(kindName).map((row) => (
           <option key={row.id} value={row.id}>
-            {row.data.title} · {row.id.slice(0, 8)}
+            {row.data.title} · {row.created_at.slice(0, 10)}
           </option>
         ))}
       </select>
@@ -135,8 +141,8 @@ function ModuleFields({ kind, editing, rows, catalogs, line }) {
                   required={
                     key === 'software_version' ||
                     line !== 'PBX' ||
-                    current(rows.filter((r) => r.kind === 'software_profile')).at(-1)?.data.hardware_strategy ===
-                      'change'
+                    current(rows.filter((r) => r.kind === 'software_profile')).at(-1)?.data
+                      .hardware_strategy === 'change'
                   }
                   defaultValue={data[key] || ''}
                 />
@@ -317,7 +323,8 @@ function ModuleFields({ kind, editing, rows, catalogs, line }) {
                 (c.data.products || []).flatMap((p, pi) =>
                   (p.components || []).map((part, ci) => (
                     <option key={`${c.id}|${pi}|${ci}`} value={`${c.id}|${pi}|${ci}`}>
-                      {p.name} / {part.name} · {part.model || '型号待核对'} · {c.data.source_title || '来源文件'}
+                      {p.name} / {part.name} · {part.model || '型号待核对'} ·{' '}
+                      {c.data.source_title || '来源文件'}
                     </option>
                   )),
                 ),
@@ -327,7 +334,11 @@ function ModuleFields({ kind, editing, rows, catalogs, line }) {
           {kind === 'component_assessment' && (
             <label>
               研发采用结论
-              <select name="adoption" required onVnodeMounted={(vnode) => (vnode.el.value = data.adoption || '')}>
+              <select
+                name="adoption"
+                required
+                onVnodeMounted={(vnode) => (vnode.el.value = data.adoption || '')}
+              >
                 <option value="">请选择</option>
                 <option value="adopted">采用</option>
                 <option value="replaced">替换</option>
@@ -343,11 +354,35 @@ function ModuleFields({ kind, editing, rows, catalogs, line }) {
 export const ProjectWorkArea = defineComponent({
   name: 'ProjectWorkArea',
   inheritAttrs: false,
-  props: ['pid', 'kind', 'title', 'rows', 'roles', 'userName', 'request', 'refresh', 'line'],
+  props: [
+    'pid',
+    'kind',
+    'title',
+    'rows',
+    'roles',
+    'userName',
+    'request',
+    'refresh',
+    'line',
+    'mode',
+    'analysis',
+  ],
   setup(props) {
     const basis = shallowRef();
     const en = computed(() => interfaceLanguage.value === 'en');
     const editing = shallowRef();
+    const opened = shallowRef(false),
+      panel = shallowRef(),
+      saved = shallowRef('');
+    function begin(row) {
+      editing.value = row;
+      opened.value = true;
+      saved.value = error.value = '';
+      nextTick(() => {
+        panel.value?.scrollIntoView({ block: 'start' });
+        panel.value?.querySelector('input[name=title]')?.focus({ preventScroll: true });
+      });
+    }
     const sources = shallowRef([]);
     const catalogs = shallowRef([]);
     const participants = shallowRef([]);
@@ -366,13 +401,68 @@ export const ProjectWorkArea = defineComponent({
         ),
     );
     const items = computed(() => current(all.value).slice().reverse());
-    const canWrite = computed(() => (projectRoles[props.kind] || []).some((role) => props.roles.includes(role)));
+    const handoffDecision = (id) =>
+      current(props.rows.filter((r) => r.data.kind === 'test_handoff_review'))
+        .filter((r) => r.data.source_ids?.includes(id))
+        .at(-1);
+    const reviewers = shallowRef([]);
+    const review = computed(() =>
+      ['test_handoff_review', 'release_review', 'test_conclusion', 'release_check'].includes(props.kind),
+    );
+    const entryName = computed(
+      () =>
+        ({
+          issue: '问题',
+          engineering_task: '研发任务',
+          pilot: '试点反馈',
+          test_conclusion: '测试结论',
+          release_check: '发布检查',
+          test_handoff_review: '移交审核',
+        })[props.kind] || props.title,
+    );
+    const help = {
+      test_handoff: '研发填写交付版本、测试范围和已知问题，提交后由测试人员审核。',
+      test_handoff_review: '测试人员选择具体移交版本，核对交付范围后通过或退回。退回时请写明需补充的内容。',
+      test_conclusion: '选择本轮测试结果，记录结论与遗留风险。确认后可用于发布评审。',
+      release_check: '核对发布范围和交付资料，完成检查后进入发布评审。',
+      release_review: '先评审已确认的测试结论和遗留风险。评审通过后，再由授权人员批准发布。',
+      delivery_material: '上传交付文件后，新增记录并关联对应的文件版本。',
+      engineering_task: '分配给研发成员后，任务会进入技术评估，并在候选部件评估中自动匹配公司部件。',
+    };
+    onMounted(async () => {
+      if (review.value)
+        try {
+          const t = await props.request('/projects/' + props.pid + '/timeline');
+          reviewers.value = t.reviewers?.[props.kind] || [];
+        } catch (e) {
+          error.value = e.message;
+        }
+    });
+    const canWrite = computed(
+      () =>
+        (!reviewers.value.length || reviewers.value.includes(props.userName)) &&
+        (projectRoles[props.kind] || []).some((role) => props.roles.includes(role)),
+    );
     const references = computed(() =>
       props.kind === 'engineering_task'
         ? uniqueKnowledge(props.rows.filter((r) => r.kind === 'company_reference'))
         : currentEvidence(props.rows)
             .filter((r) => referenceKinds.has(r.kind) && r.data.kind !== props.kind && r.kind !== 'proposal')
-            .slice(-35),
+            .filter((r) =>
+              props.kind === 'test_handoff_review'
+                ? r.data.kind === 'test_handoff' &&
+                  (!handoffDecision(r.id) || editing.value?.data.source_ids.includes(r.id)) &&
+                  ['pending_review', 'completed'].includes(r.data.status)
+                : props.kind === 'test_conclusion'
+                  ? r.kind === 'test_run_result' || r.data.kind === 'test_result'
+                  : props.kind === 'component_assessment'
+                    ? r.data.kind === 'component_candidate'
+                    : ['release_check', 'release_review'].includes(props.kind)
+                      ? ['prd', 'upload', 'release_material', 'release_checklist'].includes(r.kind) ||
+                        ['test_conclusion', 'release_check', 'delivery_material'].includes(r.data.kind)
+                      : true,
+            )
+            .reverse(),
     );
     const uploadPurpose = computed(() =>
       ['test_case', 'test_result', 'issue', 'test_conclusion', 'test_plan', 'pilot'].includes(props.kind)
@@ -390,6 +480,20 @@ export const ProjectWorkArea = defineComponent({
         const formData = new FormData(form),
           values = Object.fromEntries(formData),
           choice = String(formData.get('component_choice') || '').split('|');
+        if (review.value || props.kind === 'test_handoff')
+          values.status = e.submitter?.value || (review.value ? 'returned' : 'open');
+        if (props.kind === 'test_handoff_review' && !editing.value) {
+          const previous = handoffDecision(sources.value[0]);
+          if (previous) throw Error('此版本已有审核结果，请展开审核记录更新，或等待研发提交新版。');
+        }
+        if (review.value && !e.submitter?.value) throw Error('请选择审核操作');
+        if (
+          ['test_handoff_review', 'test_conclusion', 'release_check', 'component_assessment'].includes(
+            props.kind,
+          ) &&
+          !sources.value.length
+        )
+          throw Error('请先选择关联依据');
         delete values.component_choice;
         delete values.need_id;
         await props.request('/projects/' + props.pid + '/work-items', {
@@ -415,6 +519,8 @@ export const ProjectWorkArea = defineComponent({
         sources.value = [];
         await props.refresh();
         form.reset();
+        opened.value = false;
+        saved.value = values.title + ' · ' + (statusNames[values.status] || '已保存');
       } catch (ex) {
         error.value = ex.message;
       } finally {
@@ -474,17 +580,52 @@ export const ProjectWorkArea = defineComponent({
     return () => {
       return (
         <>
-          <p>
-            {props.kind === 'issue'
-              ? 'Excel 中未通过、待审核或缺少结果的测试点会自动生成问题；测试人员也可手动新增，修复和复测继续保留版本记录。'
-              : '每次保存均形成独立记录；更新会关联上一版，保留来源、负责人、时间和状态。业务批准仍须在对应评审闸口单独确认。'}
-          </p>
-          {error.value && (
+          {props.kind === 'engineering_task' && (
+            <EngineeringDrafts
+              pid={props.pid}
+              mode={props.mode}
+              analysis={props.analysis}
+              rows={props.rows}
+              tasks={items.value}
+              request={props.request}
+              refresh={props.refresh}
+            />
+          )}
+          <article class="flow-head">
+            <div>
+              <h3>
+                {props.title} · {items.value.length}
+              </h3>
+              <p>
+                {help[props.kind] ||
+                  (props.kind === 'issue'
+                    ? 'Excel 中未通过、待审核或缺少结果的测试点会自动生成问题；测试人员也可手动新增，修复和复测继续保留版本记录。'
+                    : '展开记录查看详情或更新进度，历史版本自动保留。')}
+              </p>
+              {!!reviewers.value.length && <p>指定审核人 · {reviewers.value.join('、')}</p>}
+            </div>
+            {canWrite.value && !opened.value && (
+              <button
+                onClick={() => {
+                  sources.value = [];
+                  begin();
+                }}
+              >
+                {review.value ? '开始' + entryName.value : '＋ 新增' + entryName.value}
+              </button>
+            )}
+          </article>
+          {saved.value && (
+            <p class="notice" role="status">
+              {saved.value}
+            </p>
+          )}
+          {!opened.value && error.value && (
             <p class="error" role="alert">
               {error.value}
             </p>
           )}
-          {canWrite.value && uploadPurpose.value && (
+          {canWrite.value && uploadPurpose.value && !review.value && (
             <article>
               <h3>上传证据或交付资料</h3>
               <p>上传后在记录表单中勾选对应文件版本作为依据。</p>
@@ -517,20 +658,37 @@ export const ProjectWorkArea = defineComponent({
               />
             </article>
           )}
-          {canWrite.value && (
-            <article>
-              <h3>{editing.value ? '更新记录' : '新增记录'}</h3>
+          {canWrite.value && opened.value && (
+            <article ref={panel} class="flow-edit">
+              <h3>
+                {editing.value ? '更新' : review.value ? '填写' : '新增'}
+                {entryName.value}
+              </h3>
+
               <form key={editing.value?.id || props.kind} onSubmit={submit}>
                 <label>
                   标题
-                  <input name="title" required minLength={2} defaultValue={editing.value?.data.title || ''} />
+                  <input
+                    name="title"
+                    required
+                    minLength={2}
+                    defaultValue={
+                      editing.value?.data.title ||
+                      (review.value ? entryName.value + ' · ' + new Date().toLocaleDateString() : '')
+                    }
+                  />
                 </label>
                 <label>
-                  内容与处理依据
-                  <textarea name="detail" required minLength={2} defaultValue={editing.value?.data.detail || ''} />
+                  {review.value ? '审核意见与依据' : '内容与处理依据'}
+                  <textarea
+                    name="detail"
+                    required
+                    minLength={2}
+                    defaultValue={editing.value?.data.detail || ''}
+                  />
                 </label>
                 <div class="grid">
-                  <label>
+                  <label style={review.value ? { display: 'none' } : {}}>
                     来源
                     <input
                       name="source"
@@ -540,24 +698,48 @@ export const ProjectWorkArea = defineComponent({
                     />
                   </label>
                   <label>
-                    负责人
-                    <input name="owner" required defaultValue={editing.value?.data.owner || props.userName} />
+                    {review.value ? '审核人' : '负责人'}
+                    {props.kind === 'engineering_task' && basis.value?.engineers?.length ? (
+                      <select
+                        name="owner"
+                        required
+                        onVnodeMounted={(v) => (v.el.value = editing.value?.data.owner || '')}
+                      >
+                        <option value="">请选择研发成员</option>
+                        {basis.value.engineers.map((e) => (
+                          <option key={e.id} value={e.name}>
+                            {e.name}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        name="owner"
+                        readOnly={review.value}
+                        required
+                        defaultValue={
+                          review.value ? props.userName : editing.value?.data.owner || props.userName
+                        }
+                      />
+                    )}
                   </label>
                 </div>
                 <div class="grid">
-                  <label>
-                    状态
-                    <select
-                      name="status"
-                      onVnodeMounted={(vnode) => (vnode.el.value = editing.value?.data.status || 'open')}
-                    >
-                      {Object.entries(statusNames).map(([key, value]) => (
-                        <option value={key} key={key}>
-                          {value}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                  {!review.value && props.kind !== 'test_handoff' && (
+                    <label>
+                      状态
+                      <select
+                        name="status"
+                        onVnodeMounted={(vnode) => (vnode.el.value = editing.value?.data.status || 'open')}
+                      >
+                        {Object.entries(statusNames).map(([key, value]) => (
+                          <option value={key} key={key}>
+                            {value}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
                   <label>
                     计划完成日期
                     <input name="due_date" type="date" defaultValue={editing.value?.data.due_date || ''} />
@@ -670,54 +852,122 @@ export const ProjectWorkArea = defineComponent({
                     </details>
                   </>
                 ) : (
-                  <details>
+                  <details open={review.value || props.kind === 'component_assessment'}>
                     <summary>关联依据 · {sources.value.length}</summary>
+                    {!references.value.length && (
+                      <p>
+                        {props.kind === 'test_handoff_review'
+                          ? '暂无可审核的移交版本，请研发先提交移交。'
+                          : props.kind === 'test_conclusion'
+                            ? '请先在测试任务与结果中导入报告。'
+                            : '暂无可关联的资料。'}
+                      </p>
+                    )}
                     {references.value.map((row) => (
                       <label class="check" key={row.id}>
                         <input
-                          type="checkbox"
+                          type={props.kind === 'test_handoff_review' ? 'radio' : 'checkbox'}
                           checked={sources.value.includes(row.id)}
                           onInput={(e) =>
                             (sources.value = e.target.checked
-                              ? [...sources.value, row.id]
+                              ? props.kind === 'test_handoff_review'
+                                ? [row.id]
+                                : [...sources.value, row.id]
                               : sources.value.filter((id) => id !== row.id))
                           }
                         />
-                        {evidenceNames[row.kind] || '项目资料'} · {evidenceLabel(row)}
+                        {evidenceLabel(row)} ·{' '}
+                        {row.data.software_version || (row.data.status && statusNames[row.data.status])} ·{' '}
+                        {row.author} · {row.created_at.slice(0, 16)}
                       </label>
                     ))}
                   </details>
                 )}
-                <button disabled={busy.value}>保存业务记录</button>
-                {editing.value && (
+                {error.value && <p class="error">{error.value}</p>}
+                {props.kind === 'test_handoff_review' &&
+                  references.value
+                    .filter((r) => sources.value.includes(r.id))
+                    .map((r) => <HandoffDetails data={resolveHandoff(r, props.rows)} />)}
+                {review.value ? (
+                  <div class="toolbar">
+                    <button disabled={busy.value} value="completed">
+                      {
+                        {
+                          test_handoff_review: '通过移交',
+                          release_review: '评审通过',
+                          test_conclusion: '确认测试结论',
+                          release_check: '完成检查',
+                        }[props.kind]
+                      }
+                    </button>
+                    <button disabled={busy.value} class="secondary" value="returned">
+                      退回修改
+                    </button>
+                  </div>
+                ) : props.kind === 'test_handoff' ? (
+                  <div class="toolbar">
+                    <button value="pending_review" disabled={busy.value}>
+                      提交测试审核
+                    </button>
+                    <button value="open" class="secondary" disabled={busy.value}>
+                      保存草稿
+                    </button>
+                  </div>
+                ) : (
+                  <button disabled={busy.value}>
+                    {editing.value ? '保存更新' : '保存' + entryName.value}
+                  </button>
+                )}
+                {opened.value && (
                   <button
                     type="button"
                     class="secondary"
                     onClick={() => {
+                      opened.value = false;
+                      error.value = '';
                       editing.value = undefined;
                       sources.value = [];
                     }}
                   >
-                    取消更新
+                    取消
                   </button>
                 )}
               </form>
             </article>
           )}
-          <article>
+          <article class="flow-list">
             <h3>{props.title}记录</h3>
             {!items.value.length && <p>当前没有记录。</p>}
             {items.value.map((row) => (
               <details key={row.id}>
                 <summary>
-                  {row.data.title} · {statusNames[row.data.status] || row.data.status} · {row.data.owner}
+                  {row.data.title} ·{' '}
+                  {props.kind === 'test_handoff' && handoffDecision(row.id)
+                    ? handoffDecision(row.id).data.status === 'completed'
+                      ? '移交已通过'
+                      : '已退回'
+                    : statusNames[row.data.status] || row.data.status}{' '}
+                  · {row.data.owner}
                 </summary>
                 <p>{row.data.detail}</p>
-                {props.kind === 'engineering_task' && row.data.prd_id && (
+                {row.data.risk_decision && <p>风险处理 · {row.data.risk_decision}</p>}
+                {props.kind === 'test_handoff' &&
+                  current(props.rows.filter((r) => r.data.kind === 'test_handoff_review'))
+                    .filter((r) => r.data.source_ids?.includes(row.id))
+                    .map((r) => (
+                      <p class="notice">
+                        {statusNames[r.data.status]} · {r.author} · {r.data.detail}
+                      </p>
+                    ))}
+                {props.kind === 'engineering_task' && row.data.draft_id && (
+                  <TaskSource task={row.data} rows={props.rows} pid={props.pid} />
+                )}
+                {props.kind === 'engineering_task' && row.data.prd_id && !row.data.draft_id && (
                   <p>
                     项目依据：PRD v
-                    {props.rows.filter((r) => r.kind === 'prd').findIndex((r) => r.id === row.data.prd_id) + 1} ·
-                    保存时采用的已批准版本
+                    {props.rows.filter((r) => r.kind === 'prd').findIndex((r) => r.id === row.data.prd_id) +
+                      1}{' '}
+                    · 保存时采用的已批准版本
                   </p>
                 )}
                 {props.kind === 'test_handoff' && <HandoffDetails data={row.data} />}
@@ -729,16 +979,18 @@ export const ProjectWorkArea = defineComponent({
                   </p>
                 )}
                 <p>
-                  来源：{row.data.source} · 记录人：{row.author} · {row.created_at.slice(0, 16).replace('T', ' ')}
+                  来源：{row.data.source} · 记录人：{row.author} ·{' '}
+                  {row.created_at.slice(0, 16).replace('T', ' ')}
                 </p>
                 {row.data.due_date && <p>计划完成：{row.data.due_date}</p>}
-                {row.data.track !== 'general' && <p>方向：{row.data.track}</p>}
+                {row.data.track !== 'general' && <p>方向：{trackNames[row.data.track] || row.data.track}</p>}
                 {row.data.source_ids?.length > 0 && (
                   <p>
                     关联依据：
                     {row.data.source_ids
                       .map(
                         (id) =>
+                          (row.data.prd_id === id ? 'PRD' : null) ||
                           props.rows.find((r) => r.id === id)?.data.title ||
                           props.rows.find((r) => r.id === id)?.data.name ||
                           id.slice(0, 8),
@@ -750,7 +1002,7 @@ export const ProjectWorkArea = defineComponent({
                   <button
                     class="secondary"
                     onClick={() => {
-                      editing.value = row;
+                      begin(row);
                       sources.value = row.data.source_ids || [];
                     }}
                   >
@@ -979,13 +1231,14 @@ export const ContractorWorkspace = defineComponent({
                           · {review.data.conclusion}：{review.data.comment}
                         </span>
                       ))}
-                    {props.rows.find((file) => file.kind === 'upload_file' && file.data.upload_id === row.id)?.data
-                      .file?.id && (
+                    {props.rows.find((file) => file.kind === 'upload_file' && file.data.upload_id === row.id)
+                      ?.data.file?.id && (
                       <a
                         href={
                           '/api/files/' +
-                          props.rows.find((file) => file.kind === 'upload_file' && file.data.upload_id === row.id)
-                            .data.file.id
+                          props.rows.find(
+                            (file) => file.kind === 'upload_file' && file.data.upload_id === row.id,
+                          ).data.file.id
                         }
                       >
                         下载
@@ -1011,9 +1264,23 @@ export const ProductServiceArea = defineComponent({
     const items = shallowRef([]);
     const detail = shallowRef();
     const editing = shallowRef();
+    const opened = shallowRef(false),
+      panel = shallowRef(),
+      saved = shallowRef('');
+    function begin(row) {
+      editing.value = row;
+      opened.value = true;
+      saved.value = error.value = '';
+      nextTick(() => {
+        panel.value?.scrollIntoView({ block: 'start' });
+        panel.value?.querySelector('input[name=title]')?.focus({ preventScroll: true });
+      });
+    }
     const error = shallowRef('');
     const busy = shallowRef(false);
-    const canWrite = computed(() => (productRoles[props.kind] || []).some((role) => props.roles.includes(role)));
+    const canWrite = computed(() =>
+      (productRoles[props.kind] || []).some((role) => props.roles.includes(role)),
+    );
     async function load(id = selected.value) {
       const list = await props.request('/products');
       products.value = list;
@@ -1048,6 +1315,8 @@ export const ProductServiceArea = defineComponent({
         editing.value = undefined;
         await load(selected.value);
         form.reset();
+        opened.value = false;
+        saved.value = values.title + ' · ' + (statusNames[values.status] || '已保存');
       } catch (ex) {
         error.value = ex.message;
       } finally {
@@ -1082,6 +1351,8 @@ export const ProductServiceArea = defineComponent({
               aria-label="在售产品"
               value={selected.value}
               onChange={(e) => {
+                opened.value = false;
+                saved.value = '';
                 selected.value = e.target.value;
                 editing.value = undefined;
                 load(e.target.value).catch((ex) => (error.value = ex.message));
@@ -1136,13 +1407,29 @@ export const ProductServiceArea = defineComponent({
                   ))}
                 </article>
               )}
-              {canWrite.value && (
-                <article>
-                  <h3>{editing.value ? '更新记录' : '新增记录'}</h3>
+              {canWrite.value && !opened.value && (
+                <button onClick={() => begin()}>＋ 新增{props.title}</button>
+              )}
+              {saved.value && (
+                <p role="status" class="notice">
+                  {saved.value}
+                </p>
+              )}
+              {canWrite.value && opened.value && (
+                <article ref={panel} class="flow-edit">
+                  <h3>
+                    {editing.value ? '更新' : '新增'}
+                    {props.title}
+                  </h3>
                   <form key={editing.value?.id || selected.value + props.kind} onSubmit={submit}>
                     <label>
                       标题
-                      <input name="title" required minLength={2} defaultValue={editing.value?.data.title || ''} />
+                      <input
+                        name="title"
+                        required
+                        minLength={2}
+                        defaultValue={editing.value?.data.title || ''}
+                      />
                     </label>
                     <label>
                       内容与处理依据
@@ -1160,12 +1447,18 @@ export const ProductServiceArea = defineComponent({
                           name="source"
                           required
                           minLength={2}
-                          defaultValue={editing.value?.data.source || (en.value ? 'Manual entry' : '人工录入')}
+                          defaultValue={
+                            editing.value?.data.source || (en.value ? 'Manual entry' : '人工录入')
+                          }
                         />
                       </label>
                       <label>
                         负责人
-                        <input name="owner" required defaultValue={editing.value?.data.owner || props.userName} />
+                        <input
+                          name="owner"
+                          required
+                          defaultValue={editing.value?.data.owner || props.userName}
+                        />
                       </label>
                     </div>
                     <div class="grid">
@@ -1184,7 +1477,11 @@ export const ProductServiceArea = defineComponent({
                       </label>
                       <label>
                         计划完成日期
-                        <input name="due_date" type="date" defaultValue={editing.value?.data.due_date || ''} />
+                        <input
+                          name="due_date"
+                          type="date"
+                          defaultValue={editing.value?.data.due_date || ''}
+                        />
                       </label>
                     </div>
                     <label>
@@ -1216,7 +1513,10 @@ export const ProductServiceArea = defineComponent({
                         </label>
                         <label>
                           设备序列号（可选）
-                          <input name="serial_number" defaultValue={editing.value?.data.serial_number || ''} />
+                          <input
+                            name="serial_number"
+                            defaultValue={editing.value?.data.serial_number || ''}
+                          />
                         </label>
                         <label>
                           影响范围
@@ -1279,7 +1579,9 @@ export const ProductServiceArea = defineComponent({
                           优先级
                           <select
                             name="priority"
-                            onVnodeMounted={(vnode) => (vnode.el.value = editing.value?.data.priority || 'medium')}
+                            onVnodeMounted={(vnode) =>
+                              (vnode.el.value = editing.value?.data.priority || 'medium')
+                            }
                           >
                             <option value="low">低</option>
                             <option value="medium">中</option>
@@ -1289,14 +1591,24 @@ export const ProductServiceArea = defineComponent({
                         </label>
                         <label>
                           目标版本
-                          <input name="target_version" defaultValue={editing.value?.data.target_version || ''} />
+                          <input
+                            name="target_version"
+                            defaultValue={editing.value?.data.target_version || ''}
+                          />
                         </label>
                       </>
                     )}
-                    <button disabled={busy.value}>保存业务记录</button>
-                    {editing.value && (
-                      <button type="button" class="secondary" onClick={() => (editing.value = undefined)}>
-                        取消更新
+                    <button disabled={busy.value}>保存{props.title}</button>
+                    {opened.value && (
+                      <button
+                        type="button"
+                        class="secondary"
+                        onClick={() => {
+                          editing.value = undefined;
+                          opened.value = false;
+                        }}
+                      >
+                        取消
                       </button>
                     )}
                   </form>
@@ -1342,12 +1654,12 @@ export const ProductServiceArea = defineComponent({
                       {row.data.version_id && (
                         <p>
                           关联版本：
-                          {detail.value?.versions.find((v) => v.id === row.data.version_id)?.hardware_version ||
-                            '待核对'}
+                          {detail.value?.versions.find((v) => v.id === row.data.version_id)
+                            ?.hardware_version || '待核对'}
                         </p>
                       )}
                       {canWrite.value && (
-                        <button class="secondary" onClick={() => (editing.value = row)}>
+                        <button class="secondary" onClick={() => begin(row)}>
                           更新此记录
                         </button>
                       )}
@@ -1580,7 +1892,7 @@ export const ProductBaselinePicker = defineComponent({
 export const MilestoneDecision = defineComponent({
   name: 'MilestoneDecision',
   inheritAttrs: false,
-  props: ['pid', 'rows', 'roles', 'request', 'refresh', 'decision', 'stage', 'title'],
+  props: ['pid', 'rows', 'roles', 'request', 'refresh', 'decision', 'stage', 'title', 'prd', 'onApproved'],
   setup(props) {
     const role = computed(() => ({
       scope_approval: ['product'],
@@ -1608,12 +1920,61 @@ export const MilestoneDecision = defineComponent({
       ['scope_approval', 'technical_feasibility', 'prd_approval'].includes(props.decision),
     );
     const basis = computed(() => designDecision(props.rows, props.decision));
+    const labels = {
+      technical_feasibility: '确认技术可行',
+      release_approval: '批准发布',
+      scope_approval: '确认需求范围',
+      verification: '确认验证通过',
+      sales_ready: '确认销售资料就绪',
+      marketing_ready: '确认市场资料就绪',
+      support_ready: '确认售后资料就绪',
+    };
+    const reviewers = computed(() => timeline.value?.reviewers?.[props.decision] || []);
+    const authorized = computed(
+      () =>
+        timeline.value &&
+        (!reviewers.value.length || reviewers.value.includes(timeline.value.viewer)) &&
+        (role.value[props.decision] || []).some((r) => props.roles.includes(r)),
+    );
+    const release = computed(() => props.decision === 'release_approval');
     const choices = computed(() =>
       currentEvidence(props.rows)
-        .filter((row) => ['prd', 'upload', 'validation', 'review', 'work_item'].includes(row.kind))
-        .slice(-50),
+        .filter((r) => {
+          if (release.value)
+            return (
+              r.id === timeline.value?.approved_prd_id ||
+              (r.data.kind === 'release_review' && r.data.status === 'completed')
+            );
+          if (props.decision === 'verification') return r.kind === 'validation' && r.data.status === '通过';
+          return (
+            ['release_material', 'release_checklist', 'upload'].includes(r.kind) ||
+            ['delivery_material', 'release_preparation', 'release_check'].includes(r.data.kind)
+          );
+        })
+        .reverse(),
     );
-    const selectedOutputs = computed(() => (design.value ? basis.value.ids : outputs.value));
+    const latestReview = computed(() =>
+      currentEvidence(props.rows)
+        .filter((r) => r.data.kind === 'release_review')
+        .at(-1),
+    );
+    const selectedOutputs = computed(() =>
+      design.value
+        ? basis.value.ids
+        : release.value
+          ? [timeline.value?.approved_prd_id, latestReview.value?.id].filter(Boolean)
+          : outputs.value.filter((id) => choices.value.some((r) => r.id === id)),
+    );
+    const missing = computed(() => {
+      if (release.value && latestReview.value?.data.status !== 'completed')
+        return '请先完成上方发布评审并通过。';
+      if (release.value && !timeline.value?.approved_prd_id) return '请先批准 PRD。';
+      if (props.decision === 'technical_feasibility' && !basis.value.target) return '请先确认功能方案。';
+      if (!design.value && !selectedOutputs.value.length)
+        return choices.value.length ? '请选择本次审核依据。' : '暂无可审核的依据。';
+      return '';
+    });
+    const expanded = shallowRef(false);
     onMounted(() => {
       watch(
         [() => props.pid, () => props.rows.length],
@@ -1622,6 +1983,7 @@ export const MilestoneDecision = defineComponent({
             .request('/projects/' + props.pid + '/timeline')
             .then((next) => {
               timeline.value = next;
+              owner.value ||= next.viewer || '';
             })
             .catch((e) => (error.value = e.message));
         },
@@ -1634,112 +1996,179 @@ export const MilestoneDecision = defineComponent({
     return () => {
       return (
         <article>
-          <h3>{props.title}</h3>
+          <div class="flow-head">
+            <h3>{props.title}</h3>
+            <span class="badge">{history.value.length ? '已有批准记录' : '待确认'}</span>
+          </div>
+          {props.decision === 'technical_feasibility' && (
+            <p>此处确认整体功能方案的技术可行性。单项评估由上方各负责人分别提交。</p>
+          )}
+          {release.value && <p>批准将关联最新评审与已批准的 PRD。正式发布需进入下一页操作。</p>}
+          {!!reviewers.value.length && <p>指定审核人 · {reviewers.value.join('、')}</p>}
           {error.value && (
             <p class="error" role="alert">
               {error.value}
             </p>
           )}
-          {history.value.map((event) => (
-            <p key={event.id}>
-              {event.created_at.slice(0, 16)} · {event.author} · {event.owner} · {event.reason}
+          {props.prd && (
+            <p class="notice">
+              批准对象为编辑区正文，保存后自动解析。<b>{props.prd.content.trim().length}</b> 字符 ·{' '}
+              {props.prd.mode === 'demo' ? '演示模式' : '真实模型'}
             </p>
-          ))}
-          {(role.value[props.decision] || []).some((value) => props.roles.includes(value)) && (
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                busy.value = true;
-                error.value = '';
-                try {
-                  await props.request('/projects/' + props.pid + '/stages', {
-                    stage: props.stage,
-                    track: 'main',
-                    status: 'completed',
-                    owner: owner.value,
-                    reason: reason.value,
-                    decision: props.decision,
-                    output_ids: selectedOutputs.value,
-                  });
-                  timeline.value = await props.request('/projects/' + props.pid + '/timeline');
-                  await props.refresh();
-                  outputs.value = [];
-                  reason.value = '';
-                } catch (ex) {
-                  error.value = ex.message;
-                } finally {
-                  busy.value = false;
-                }
-              }}
-            >
-              <label>
-                决定负责人
-                <input required value={owner.value} onInput={(e) => (owner.value = e.target.value)} />
-              </label>
-              <label>
-                结论与依据
-                <textarea
-                  required
-                  minLength={2}
-                  value={reason.value}
-                  onInput={(e) => (reason.value = e.target.value)}
-                />
-              </label>
-              <fieldset>
-                <legend>本次决策依据</legend>
-                {design.value ? (
-                  <details>
-                    <summary>
-                      已确认需求 {basis.value.needs.length} 项 · 设计基准 {basis.value.baselines.length} 项
-                    </summary>
-                    {basis.value.needs.map((r) => (
-                      <details key={r.id}>
-                        <summary>{evidenceLabel(r)}</summary>
-                        <p>{r.data.description}</p>
-                        <p>目标版本：{r.data.target_version || '待明确'}</p>
-                      </details>
-                    ))}
-                    {basis.value.baselines.map((r) => (
-                      <details key={r.id}>
-                        <summary>{evidenceNames[r.kind]}</summary>
-                        <RecordContent row={r} records={props.rows} />
-                      </details>
-                    ))}
-                  </details>
-                ) : (
-                  choices.value.map((row) => (
-                    <label key={row.id} class="check">
-                      <input
-                        type="checkbox"
-                        checked={outputs.value.includes(row.id)}
-                        onInput={(e) =>
-                          (outputs.value = e.target.checked
-                            ? [...outputs.value, row.id]
-                            : outputs.value.filter((id) => id !== row.id))
-                        }
-                      />
-                      {evidenceNames[row.kind] || '项目资料'} · {evidenceLabel(row)}
-                    </label>
-                  ))
-                )}
-              </fieldset>
-              {design.value && props.decision === 'technical_feasibility' && basis.value.target && (
-                <details>
-                  <summary>本次评审方案：{evidenceLabel(basis.value.target)}</summary>
-                  <RecordContent row={basis.value.target} records={props.rows} />
-                </details>
-              )}
-              <button
-                disabled={
-                  busy.value ||
-                  !selectedOutputs.value.length ||
-                  (design.value && props.decision !== 'scope_approval' && !basis.value.target)
-                }
-              >
-                保存人工决定
-              </button>
-            </form>
           )}
+          {!!history.value.length && (
+            <details>
+              <summary>
+                批准历史 · {history.value.length} · {history.value.at(-1).author}
+              </summary>
+              {history.value
+                .slice()
+                .reverse()
+                .map((event) => (
+                  <p key={event.id}>
+                    {props.prd &&
+                      props.rows
+                        .filter((r) => r.kind === 'prd')
+                        .map(
+                          (r, i) =>
+                            event.output_ids.includes(r.id) && (
+                              <a key={r.id} href={'/api/projects/' + props.pid + '/prd/' + r.id + '/docx'}>
+                                PRD v{i + 1}
+                              </a>
+                            ),
+                        )}
+                    {event.created_at.slice(0, 16)} · {event.author} · {event.owner} · {event.reason}
+                  </p>
+                ))}
+            </details>
+          )}
+          {release.value && missing.value && !!history.value.length && <p class="notice">{missing.value}</p>}
+          {authorized.value &&
+            !(release.value && missing.value) &&
+            !!history.value.length &&
+            !expanded.value &&
+            !props.prd && (
+              <button class="secondary" onClick={() => (expanded.value = true)}>
+                重新审核
+              </button>
+            )}
+          {release.value && !!missing.value && !history.value.length && <p class="notice">{missing.value}</p>}
+          {authorized.value &&
+            !(release.value && missing.value) &&
+            (!history.value.length || expanded.value || props.prd) && (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  busy.value = true;
+                  error.value = '';
+                  try {
+                    const result = await props.request('/projects/' + props.pid + '/stages', {
+                      ...(props.prd ? { prd: props.prd } : {}),
+                      stage: props.stage,
+                      track: 'main',
+                      status: 'completed',
+                      owner: owner.value,
+                      reason: reason.value,
+                      decision: props.decision,
+                      output_ids: selectedOutputs.value,
+                    });
+                    timeline.value = await props.request('/projects/' + props.pid + '/timeline');
+                    await props.refresh();
+                    if (result.prd) {
+                      props.onApproved(result.prd);
+                      document.querySelector('.prd-analysis')?.scrollIntoView({ block: 'center' });
+                    }
+                    expanded.value = false;
+                    outputs.value = [];
+                    reason.value = '';
+                  } catch (ex) {
+                    error.value = ex.message;
+                  } finally {
+                    busy.value = false;
+                  }
+                }}
+              >
+                <label>
+                  决定负责人
+                  <input required value={owner.value} onInput={(e) => (owner.value = e.target.value)} />
+                </label>
+                <label>
+                  结论与依据
+                  <textarea
+                    required
+                    minLength={2}
+                    value={reason.value}
+                    onInput={(e) => (reason.value = e.target.value)}
+                  />
+                </label>
+                <fieldset>
+                  <legend>本次决策依据</legend>
+                  {design.value ? (
+                    <details>
+                      <summary>
+                        已确认需求 {basis.value.needs.length} 项 · 设计基准 {basis.value.baselines.length} 项
+                      </summary>
+                      {basis.value.needs.map((r) => (
+                        <details key={r.id}>
+                          <summary>{evidenceLabel(r)}</summary>
+                          <p>{r.data.description}</p>
+                          <p>目标版本：{r.data.target_version || '待明确'}</p>
+                        </details>
+                      ))}
+                      {basis.value.baselines.map((r) => (
+                        <details key={r.id}>
+                          <summary>{evidenceNames[r.kind]}</summary>
+                          <RecordContent row={r} records={props.rows} />
+                        </details>
+                      ))}
+                    </details>
+                  ) : release.value ? (
+                    <p>
+                      {choices.value
+                        .filter((r) => selectedOutputs.value.includes(r.id))
+                        .map((r) => evidenceLabel(r) + ' · ' + r.created_at.slice(0, 10))
+                        .join(' / ')}
+                    </p>
+                  ) : (
+                    choices.value.map((row) => (
+                      <label key={row.id} class="check">
+                        <input
+                          type="checkbox"
+                          checked={outputs.value.includes(row.id)}
+                          onInput={(e) =>
+                            (outputs.value = e.target.checked
+                              ? [...outputs.value, row.id]
+                              : outputs.value.filter((id) => id !== row.id))
+                          }
+                        />
+                        {evidenceLabel(row)} ·{' '}
+                        {row.data.software_version || (row.data.status && statusNames[row.data.status])} ·{' '}
+                        {row.author} · {row.created_at.slice(0, 16)}
+                      </label>
+                    ))
+                  )}
+                </fieldset>
+                {design.value && props.decision === 'technical_feasibility' && basis.value.target && (
+                  <details>
+                    <summary>本次评审方案：{evidenceLabel(basis.value.target)}</summary>
+                    <RecordContent row={basis.value.target} records={props.rows} />
+                  </details>
+                )}
+                {missing.value && <p class="notice">{missing.value}</p>}
+                <button
+                  disabled={
+                    busy.value ||
+                    !!missing.value ||
+                    (props.prd
+                      ? !props.prd.content.trim()
+                      : !selectedOutputs.value.length ||
+                        (design.value && props.decision !== 'scope_approval' && !basis.value.target))
+                  }
+                >
+                  {props.prd ? '保存并批准 PRD，生成研发草案' : labels[props.decision] || '确认通过'}
+                </button>
+              </form>
+            )}
         </article>
       );
     };
@@ -1748,7 +2177,7 @@ export const MilestoneDecision = defineComponent({
 export const ReleasePanel = defineComponent({
   name: 'ReleasePanel',
   inheritAttrs: false,
-  props: ['pid', 'rows', 'roles', 'isOwner', 'request', 'line'],
+  props: ['pid', 'rows', 'roles', 'isOwner', 'request', 'line', 'availableTabs', 'onNavigate'],
   setup(props) {
     const timeline = shallowRef();
     const hardware = shallowRef('');
@@ -1781,9 +2210,39 @@ export const ReleasePanel = defineComponent({
         })),
     ]);
     const currentRows = computed(() => current(props.rows.filter((row) => row.kind === 'work_item')));
-    const ready = (kind) =>
-      currentRows.value.some((row) => row.data.kind === kind && row.data.status === 'completed');
-    const canPublish = computed(() => props.isOwner || props.roles.includes('release'));
+    const latest = (kind) => currentRows.value.filter((r) => r.data.kind === kind).at(-1);
+    const checks = computed(() => {
+      const approval = timeline.value?.stages
+        .flatMap((s) => s.history)
+        .filter((r) => r.decision === 'release_approval')
+        .at(-1);
+      const review = latest('release_review');
+      const currentReview =
+        review?.data.status === 'completed' &&
+        review.data.result_id === latest('test_conclusion')?.id &&
+        !(latest('release_check')?.created_at > review.created_at);
+      return [
+        [44, '测试结论', latest('test_conclusion')?.data.status === 'completed'],
+        [45, '发布检查', latest('release_check')?.data.status === 'completed'],
+        [23, '发布评审', currentReview],
+        [
+          23,
+          '产品发布批准',
+          currentReview &&
+            approval?.output_ids.includes(timeline.value?.approved_prd_id) &&
+            (!props.rows.some(
+              (r) => r.data.kind === 'release_review' && approval.output_ids.includes(r.id),
+            ) ||
+              approval.output_ids.includes(review.id)),
+        ],
+      ];
+    });
+    const canPublish = computed(
+      () =>
+        (props.isOwner || props.roles.includes('release')) &&
+        (!timeline.value?.reviewers?.formal_release?.length ||
+          timeline.value.reviewers.formal_release.includes(timeline.value.viewer)),
+    );
     onMounted(() => {
       watch(
         [() => props.pid],
@@ -1799,7 +2258,9 @@ export const ReleasePanel = defineComponent({
     return () => {
       return (
         <>
-          <p>资料齐备、测试结论、发布评审与正式发布分别记录。实际发布时间及最终文件版本将固定在产品版本快照中。</p>
+          <p>
+            资料齐备、测试结论、发布评审与正式发布分别记录。实际发布时间及最终文件版本将固定在产品版本快照中。
+          </p>
           {error.value && (
             <p class="error" role="alert">
               {error.value}
@@ -1807,11 +2268,21 @@ export const ReleasePanel = defineComponent({
           )}
           <article>
             <h3>发布条件</h3>
-            <p>
-              发布检查：{ready('release_check') ? '已完成' : '待完成'} · 测试结论：
-              {ready('test_conclusion') ? '已确认' : '待确认'} · 发布评审：
-              {ready('release_review') ? '已通过' : '待审核'}
-            </p>
+            {checks.value.map(([id, title, ok]) => (
+              <div class="flow-head" key={title}>
+                <p>
+                  <span class="badge">{ok ? '已完成' : '待处理'}</span> {title}
+                </p>
+                {!ok && props.availableTabs?.includes(id) && (
+                  <button class="secondary" onClick={() => props.onNavigate(id)}>
+                    前往{title}
+                  </button>
+                )}
+              </div>
+            ))}
+            {!!timeline.value?.reviewers?.formal_release?.length && (
+              <p>指定发布人 · {timeline.value.reviewers.formal_release.join('、')}</p>
+            )}
           </article>
           {timeline.value?.releases?.length > 0 && (
             <article>
@@ -1819,8 +2290,8 @@ export const ReleasePanel = defineComponent({
               {timeline.value.releases.map((v) => (
                 <p key={v.id}>
                   {v.kind === 'demo' && '模拟发布 · '}
-                  {v.released_at} · {v.release_scope || '历史范围待核对'} · 硬件 {v.hardware_version || '—'} / 固件{' '}
-                  {v.firmware_version || '—'} / 结构 {v.structure_version || '—'} · {v.change_note}
+                  {v.released_at} · {v.release_scope || '历史范围待核对'} · 硬件 {v.hardware_version || '—'} /
+                  固件 {v.firmware_version || '—'} / 结构 {v.structure_version || '—'} · {v.change_note}
                 </p>
               ))}
             </article>
@@ -1894,7 +2365,11 @@ export const ReleasePanel = defineComponent({
                 <div class="grid">
                   <label>
                     计划发布时间
-                    <input type="date" value={planned.value} onInput={(e) => (planned.value = e.target.value)} />
+                    <input
+                      type="date"
+                      value={planned.value}
+                      onInput={(e) => (planned.value = e.target.value)}
+                    />
                   </label>
                   <label>
                     实际发布日期
@@ -1932,7 +2407,9 @@ export const ReleasePanel = defineComponent({
                     onInput={(e) => (change.value = e.target.value)}
                   />
                 </label>
-                <button disabled={busy.value || !files.value.length}>正式发布</button>
+                <button disabled={busy.value || !files.value.length || checks.value.some((c) => !c[2])}>
+                  正式发布
+                </button>
               </form>
             </article>
           )}
@@ -1952,7 +2429,9 @@ export const ValidationForm = defineComponent({
     const error = shallowRef('');
     const targets = computed(() =>
       props.rows
-        .filter((row) => (row.kind === 'work_item' && row.data.kind === 'test_result') || row.kind === 'upload')
+        .filter(
+          (row) => (row.kind === 'work_item' && row.data.kind === 'test_result') || row.kind === 'upload',
+        )
         .slice(-40),
     );
     return () => {
@@ -2049,7 +2528,9 @@ export const WorkQueue = defineComponent({
       ...active.value.filter(
         (r) =>
           r.data.status === 'blocked' ||
-          (r.data.due_date && r.data.due_date < today.value && !['completed', 'closed'].includes(r.data.status)),
+          (r.data.due_date &&
+            r.data.due_date < today.value &&
+            !['completed', 'closed'].includes(r.data.status)),
       ),
       ...(timeline.value?.stages || []).filter(
         (r) =>
@@ -2130,8 +2611,8 @@ export const WorkQueue = defineComponent({
               .reverse()
               .map((v) => (
                 <p key={v.id}>
-                  {v.kind === 'demo' ? '模拟发布' : '实际发布'} {v.released_at} · {v.hardware_version || '—'} /{' '}
-                  {v.firmware_version || '—'} / {v.structure_version || '—'}
+                  {v.kind === 'demo' ? '模拟发布' : '实际发布'} {v.released_at} · {v.hardware_version || '—'}{' '}
+                  / {v.firmware_version || '—'} / {v.structure_version || '—'}
                 </p>
               ))}
           </article>

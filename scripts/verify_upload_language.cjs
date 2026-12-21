@@ -1,3 +1,4 @@
+const selectProject = require('./select_project.cjs');
 // Run on an isolated PA/PBX demo instance. Creates a design file and a review.
 const { chromium, expect } = require('../frontend/node_modules/@playwright/test');
 const base = process.env.UI_TEST_URL;
@@ -29,7 +30,7 @@ if (!base) throw Error('Set UI_TEST_URL to an isolated seeded instance');
       .getByRole('button', { name: /进入 PA / })
       .first()
       .click();
-    await p.locator('aside select').selectOption({ index: 1 });
+    await selectProject(p);
     await p.locator('nav button').filter({ hasText: '技术研发' }).click();
     await p.locator('.subnav').getByRole('button', { name: '设计文件与评审', exact: true }).click();
     const lang = (value) => p.locator('.language-select').first().selectOption(value);

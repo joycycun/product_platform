@@ -109,17 +109,17 @@ export const menuGroups = [
       {
         id: 15,
         label: '软件／硬件／结构任务',
-        roles: ['engineering', 'contractor'],
+        roles: ['engineering', 'product', 'contractor'],
       },
       {
         id: 16,
         label: '技术评估',
-        roles: ['engineering'],
+        roles: ['engineering', 'product'],
       },
       {
         id: 48,
         label: '候选部件评估',
-        roles: ['engineering'],
+        roles: ['engineering', 'product'],
       },
       {
         id: 8,

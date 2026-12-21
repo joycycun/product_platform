@@ -51,7 +51,9 @@ const ProposalWorkspace = defineComponent({
             : !feedback.value.some((f) => f.created_at > r.created_at)),
       ),
     );
-    const plan = computed(() => current.value.at(-1));
+    const showDrafts = shallowRef(false);
+    const approved = computed(() => allPlans.value.find((r) => r.id === selection.value?.data.proposal_id));
+    const plan = computed(() => showDrafts.value ? current.value.at(-1) : approved.value || current.value.at(-1));
     const historical = computed(() => allPlans.value.filter((r) => r.id !== plan.value?.id));
     const selection = computed(() => props.rows.filter((r) => r.kind === 'selection').at(-1));
     const canProduct = computed(() =>
@@ -114,7 +116,8 @@ const ProposalWorkspace = defineComponent({
             </p>
           )}
           <div class="toolbar">
-            {canProduct.value && (
+            {approved.value && <button class="secondary" onClick={() => (showDrafts.value = !showDrafts.value)}>{showDrafts.value ? '返回已通过方案' : '查看修订与历史版本'}</button>}
+            {canProduct.value && (!approved.value || showDrafts.value) && (
               <button
                 disabled={busy.value || !ready.value}
                 onClick={() =>
@@ -156,11 +159,11 @@ const ProposalWorkspace = defineComponent({
                   <button class="secondary" onClick={download}>
                     下载 Markdown
                   </button>
-                  {selection.value?.data.proposal_id === plan.value.id && <span class="badge">最终方案</span>}
+                  {selection.value?.data.proposal_id === plan.value.id && <span class="badge">已审批通过 · 后续流程依据</span>}
                 </div>
               </div>
               <RecordContent row={plan.value} records={props.rows} />
-              {canReview.value && (
+              {canReview.value && (!approved.value || showDrafts.value) && (
                 <div class="proposal-actions">
                   <details>
                     <summary>修订完整文档</summary>
@@ -206,12 +209,12 @@ const ProposalWorkspace = defineComponent({
                 >
                   {selection.value?.data.proposal_id === plan.value.id
                     ? '已确认最终方案'
-                    : '确认最终方案并生成 PRD'}
+                    : '确认最终方案，后续手动上传 PRD'}
                 </button>
               )}
             </article>
           )}
-          {!!historical.value.length && (
+          {!!historical.value.length && (!approved.value || showDrafts.value) && (
             <details class="proposal-history">
               <summary>历史方案版本 · {historical.value.length}</summary>
               {historical.value

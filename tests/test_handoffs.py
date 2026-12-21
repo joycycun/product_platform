@@ -77,3 +77,13 @@ def test_legacy_resolution_and_frozen_test_snapshot(client):
     assert c.get(root+'/test-runs/context').json()['device']['handoff']['software_version']=='new-FW'
     assert c.get(root+'/test-runs').json()[0]['data']['device']['handoff']==snapshot
     assert db.record(old['id'],pid,'work_item')['data']['software_version']=='old-FW'
+
+def test_review_current_submission_only(client):
+    pid=project(client)
+    url='/api/projects/'+pid+'/work-items'
+    handoff=client.post(url,json=DELIVERY).json()
+    review=dict(kind='test_handoff_review',title='测试接收',source='人工核对',owner='admin',detail='补充说明',status='returned',source_ids=[handoff['id']])
+    assert client.post(url,json=review).status_code==422
+    submitted=client.post(url,json=DELIVERY|dict(status='pending_review',previous_id=handoff['id'])).json()
+    assert client.post(url,json=review).status_code==422
+    assert client.post(url,json=review|dict(source_ids=[submitted['id']])).status_code==200

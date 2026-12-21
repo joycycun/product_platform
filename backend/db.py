@@ -26,6 +26,19 @@ def init():
         CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,name TEXT UNIQUE NOT NULL,password TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id TEXT NOT NULL,expires REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,direction TEXT NOT NULL,constraints TEXT NOT NULL,created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS part_analyses(
+            project_id TEXT REFERENCES projects(id) ON DELETE CASCADE, root TEXT, task_id TEXT,
+            prd_id TEXT, plan_id TEXT, revision TEXT, analyzed_at TEXT, mode TEXT,
+            PRIMARY KEY(project_id,root));
+        CREATE TABLE IF NOT EXISTS part_choices(
+            id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+            root TEXT, model_key TEXT, snapshot TEXT, change TEXT, previous TEXT, decisions TEXT,
+            UNIQUE(project_id,root,model_key));
+        CREATE TABLE IF NOT EXISTS engineering_drafts(
+            id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            batch TEXT NOT NULL, revision INTEGER NOT NULL, state TEXT NOT NULL, data TEXT NOT NULL,
+            author TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS engineering_drafts_project ON engineering_drafts(project_id,state);
         CREATE TABLE IF NOT EXISTS members(project_id TEXT,user_id TEXT,role TEXT NOT NULL,PRIMARY KEY(project_id,user_id));
         CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY,project_id TEXT NOT NULL,kind TEXT NOT NULL,data TEXT NOT NULL,created_at TEXT NOT NULL,author TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS records_project_kind ON records(project_id,kind);
@@ -127,6 +140,10 @@ def init():
         CREATE TABLE IF NOT EXISTS company_facts(id TEXT PRIMARY KEY,document_id TEXT NOT NULL,component_id TEXT,
             kind TEXT NOT NULL,name TEXT NOT NULL,value TEXT NOT NULL,quote TEXT NOT NULL,page INTEGER,
             status TEXT NOT NULL,reviewed_by TEXT NOT NULL,created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS company_document_highlights(
+            document_id TEXT NOT NULL REFERENCES company_documents(id) ON DELETE CASCADE,
+            language TEXT NOT NULL, fingerprint TEXT NOT NULL, points TEXT NOT NULL,
+            PRIMARY KEY(document_id,language));
         CREATE INDEX IF NOT EXISTS company_documents_model ON company_documents(model_id);
         CREATE INDEX IF NOT EXISTS company_facts_document ON company_facts(document_id);
         INSERT OR IGNORE INTO migrations VALUES(12);

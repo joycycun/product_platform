@@ -195,7 +195,11 @@ def register(app,user,access,product_access):
                 if not b.target_version:raise ValueError('研发任务须填写目标版本')
                 approved={r['decision'] for r in c.execute("SELECT decision FROM stage_events WHERE project_id=? AND status='completed'",(pid,))}
                 if not {'scope_approval','prd_approval'}<=approved:raise ValueError('研发任务须基于已确认的需求范围和 PRD 基线')
-                prd=db.record(b.prd_id,pid,'prd') if contractor and b.prd_id else design_basis.approved_prd(pid,c)
+                origin=linked(b.previous_id,'work_item','engineering_task') if b.previous_id else {}
+                if origin.get('draft_id'):
+                    prd=db.record(origin['prd_id'],pid,'prd')
+                else:
+                    prd=db.record(b.prd_id,pid,'prd') if contractor and b.prd_id else design_basis.approved_prd(pid,c)
                 if not prd:raise ValueError('请先在产品设计阶段批准具体 PRD 版本')
                 for rid in b.source_ids:
                     source=db.record(rid,pid)
@@ -233,11 +237,16 @@ def register(app,user,access,product_access):
                     candidates={r['id'] for r in db.rows(pid,'work_item') if r['data'].get('kind')=='test_handoff' and r['data'].get('prototype_id')==b.prototype_id}
                 else:raise ValueError('请选择已审核的测试移交记录')
                 reviews=current(db.rows(pid,'work_item'))
-                if not any(r['data'].get('kind')=='test_handoff_review' and r['data'].get('status')=='completed' and candidates.intersection(r['data'].get('source_ids',[])) for r in reviews):
+                candidates &= {r['id'] for r in reviews if r['data'].get('kind')=='test_handoff'}
+                decision=next((r for r in reversed(reviews) if r['data'].get('kind')=='test_handoff_review' and candidates.intersection(r['data'].get('source_ids',[]))),None)
+                if not decision or decision['data'].get('status')!='completed':
                     raise ValueError('测试须基于已审核的研发移交记录')
             if b.kind=='test_handoff_review':
-                if not b.source_ids or not any(linked(rid,'work_item').get('kind')=='test_handoff' for rid in b.source_ids):
-                    raise ValueError('移交审核须引用测试移交记录')
+                handoffs_ready={r['id'] for r in current(db.rows(pid,'work_item')) if r['data'].get('kind')=='test_handoff' and r['data'].get('status') in ('pending_review','completed')}
+                if len(handoffs_ready.intersection(b.source_ids))!=1 or len(b.source_ids)!=1:
+                    raise ValueError('请选择一条已提交的当前测试移交记录')
+                if any(r['data'].get('kind')=='test_handoff_review' and b.source_ids[0] in r['data'].get('source_ids',[]) and r['id']!=b.previous_id for r in current(db.rows(pid,'work_item'))):
+                    raise HTTPException(409,'该版本已有审核结果，请刷新查看')
             if b.kind=='test_plan' and b.status=='completed':
                 if not b.scope:raise ValueError('完成测试计划须指定测试范围')
                 reviewed_handoff()
@@ -265,7 +274,8 @@ def register(app,user,access,product_access):
                     raise ValueError('测试结论须引用执行结果')
             if b.kind=='release_review':
                 if not b.risk_decision:raise ValueError('发布评审须明确未解决问题的风险决定')
-                linked(b.result_id,'work_item','test_conclusion')
+                if b.result_id not in {r['id'] for r in current(db.rows(pid,'work_item')) if r['data'].get('kind')=='test_conclusion' and r['data'].get('status')=='completed'}:
+                    raise ValueError('请选择已确认的当前测试结论')
             if b.kind=='release_check' and b.status=='completed' and not b.source_ids:
                 raise ValueError('发布检查完成须引用资料版本或测试结论')
             if b.kind in ('component_candidate','component_assessment'):
@@ -292,6 +302,10 @@ def register(app,user,access,product_access):
                 if not previous or json.loads(previous['data']).get('kind')!=b.kind:raise ValueError('上一记录不属于相同项目和分类')
                 if b.previous_id not in {row['id'] for row in current(db.rows(pid,'work_item'))}:raise HTTPException(409,'记录已有更新版本')
         extra={}
+        if b.kind=='engineering_task' and origin.get('draft_id'):
+            extra={k:origin[k] for k in ('draft_id','proposal_id','features','sections','priority','deliverables',
+                                        'acceptance','dependencies','specifications','merged_from','provenance') if k in origin}
+            if origin.get('owner')==b.owner:extra['engineer_id']=origin.get('engineer_id','')
         if b.kind=='test_conclusion':
             latest=current(db.rows(pid,'work_item'))
             cases=[row for row in latest if row['data'].get('kind')=='test_case' and row['data'].get('status')=='completed']
@@ -310,7 +324,11 @@ def register(app,user,access,product_access):
             else:
                 extra['coverage']={'confirmed_cases':len(cases),'executed_cases':sum(latest_results.get(row['id']) in ('passed','failed','blocked') for row in cases),
                                    'passed_cases':sum(latest_results.get(row['id'])=='passed' for row in cases),'unresolved_issues':len(unresolved)}
-        return db.add(pid,'work_item',b.model_dump()|extra|{'decision':'progress_record','source_line':u['line_scope']},u['name'])
+        row=db.add(pid,'work_item',b.model_dump()|extra|{'decision':'progress_record','source_line':u['line_scope']},u['name'])
+        if b.kind=='engineering_task' and not contractor:
+            from . import part_choices
+            part_choices.assigned(pid,row,u)
+        return row
 
     @app.get('/api/products/{product_id}/work-items')
     def product_items(product_id:str,u=Depends(user)):

@@ -286,6 +286,12 @@ def register(app,user,access,product_access):
     def dispatch(pid:str,rid:str,u=Depends(user)):
         access(pid,u,roles=['test']);run=run_record(pid,rid,u)
         if run['data'].get('mode')!='live':raise ValueError('演示规划不能发送到真实测试平台，请在真实模式创建新测试任务')
+        delivery=handoffs.latest(pid)
+        if not delivery or delivery['id']!=run['data']['device'].get('handoff',{}).get('id'):
+            raise ValueError('测试移交版本已变化，请重新规划测试')
+        reviews=[r for r in db.rows(pid,'work_item') if r['data'].get('kind')=='test_handoff_review' and delivery['id'] in r['data'].get('source_ids',[])]
+        if (reviews and reviews[-1]['data'].get('status')!='completed') or (not reviews and delivery['status'] in ('open','pending_review','returned','in_progress','blocked')):
+            raise ValueError('请先通过当前版本的测试移交审核，再发送测试任务')
         if not os.getenv('TEST_PLATFORM_URL'):raise ValueError('测试平台接口尚未配置；可先导入返回的 Excel 报告')
         if any(row['data'].get('run_id')==rid for row in db.rows(pid,'test_run_result')):
             raise HTTPException(409,'此测试任务已有结果')

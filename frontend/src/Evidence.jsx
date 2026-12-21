@@ -103,7 +103,11 @@ export const PrdFiles = defineComponent({
         <article>
           <h3>PRD 上传文件与版本</h3>
           {error.value && <p role="alert">{error.value}</p>}
-          {files.value.length ? render(files.value.at(-1)) : <p>尚未上传 PRD 文件。</p>}
+          {files.value.length ? (
+            render(files.value.at(-1))
+          ) : (
+            <p>此处仅显示导入的 DOCX。已保存的 PRD 请在当前版本和历史版本中查看。</p>
+          )}
           {files.value.length > 1 && (
             <details>
               <summary>历史文件版本 · {files.value.length - 1}</summary>

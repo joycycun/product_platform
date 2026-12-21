@@ -49,7 +49,14 @@ class TranslationRequest(Strict):
     texts:list[str]=Field(min_length=1,max_length=12)
 class TranslationResult(Strict):
     translations:list[str]=Field(min_length=1,max_length=12)
+class ApprovalDocument(Strict):
+    content:str=Field(min_length=1,max_length=200000)
+    candidate_id:str=''
+    base_id:str=''
+    mode:Literal['live','demo']
+
 class StageEvent(Strict):
+    prd:ApprovalDocument|None=None
     stage:Literal['requirements','positioning','scope','solution_prd','development','prototype','testing','release_readiness','release']
     track:Literal['main','software','hardware','structure']='main'
     status:Literal['not_started','in_progress','pending_review','blocked','returned','completed']

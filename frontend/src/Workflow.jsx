@@ -464,7 +464,7 @@ export const DesignFiles = defineComponent({
                       }
                     >
                       <option value="">暂不关联</option>
-                      {plans.value.map((r) => (
+                      {plans.value.filter((r) => r.id === props.rows.filter((v) => v.kind === 'selection').at(-1)?.data.proposal_id).map((r) => (
                         <option key={r.id} value={r.id}>
                           {r.data.name}
                         </option>

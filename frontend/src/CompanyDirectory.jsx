@@ -1,4 +1,5 @@
 import { computed, shallowRef, defineComponent, watch, onMounted } from 'vue';
+import DocumentHighlights from './DocumentHighlights.vue';
 import FilePicker from './FilePicker.vue';
 import { ArrowLeft, BookOpen, FileText, Package, Plus, Search, UploadCloud } from 'lucide-vue-next';
 const ReviewControl = defineComponent({
@@ -124,6 +125,63 @@ const ReviewControl = defineComponent({
 function DocumentCard({ document, mid, pid, componentId, request, run, refresh }) {
   const facts = document.facts || [];
   const verified = facts.filter((f) => f.status === 'verified').length;
+  const reviewedVersion = document.control?.status === 'verified';
+  const pending = facts.filter(f => f.status === 'pending');
+  const reviewed = facts.filter(f => f.status !== 'pending');
+  const renderFact = (fact) => (
+    <div class="directory-fact" key={fact.id}>
+      <div>
+        <span class="badge">
+          {fact.kind === 'performance'
+            ? '性能'
+            : fact.kind === 'specification'
+              ? '规格'
+              : fact.kind === 'component'
+                ? '部件'
+                : '产品'}
+        </span>
+        <strong>
+          {fact.name}：{fact.value}
+        </strong>
+        <span class="badge">
+          {fact.status === 'verified' ? '已核对' : fact.status === 'rejected' ? '不采用' : '待核对'}
+        </span>
+      </div>
+      <p>原文：“{fact.quote}”</p>
+      <small>
+        原文件：{document.filename || document.title} · 页码：{fact.page || '无固定页码'} · 资料版本：
+        {document.version}
+      </small>
+      {document.can_write && (
+        <div class="toolbar">
+          <button
+            class="secondary"
+            onClick={() =>
+              run(() =>
+                request(`/company-directory/${mid}/facts/${fact.id}/review`, {
+                  status: 'verified',
+                }),
+              )
+            }
+          >
+            确认此项
+          </button>
+          <button
+            class="secondary"
+            onClick={() =>
+              run(() =>
+                request(`/company-directory/${mid}/facts/${fact.id}/review`, {
+                  status: 'rejected',
+                }),
+              )
+            }
+          >
+            不采用
+          </button>
+        </div>
+      )}
+    </div>
+  );
   return (
     <article class="directory-document" data-document-id={document.id}>
       <div class="directory-document-head">
@@ -180,61 +238,12 @@ function DocumentCard({ document, mid, pid, componentId, request, run, refresh }
       />
       {!!facts.length && (
         <div class="directory-facts">
-          <h4>结构化提取 · 逐项核对</h4>
-          {facts.map((fact) => (
-            <div class="directory-fact" key={fact.id}>
-              <div>
-                <span class="badge">
-                  {fact.kind === 'performance'
-                    ? '性能'
-                    : fact.kind === 'specification'
-                      ? '规格'
-                      : fact.kind === 'component'
-                        ? '部件'
-                        : '产品'}
-                </span>
-                <strong>
-                  {fact.name}：{fact.value}
-                </strong>
-                <span class="badge">
-                  {fact.status === 'verified' ? '已核对' : fact.status === 'rejected' ? '不采用' : '待核对'}
-                </span>
-              </div>
-              <p>原文：“{fact.quote}”</p>
-              <small>
-                原文件：{document.filename || document.title} · 页码：{fact.page || '无固定页码'} · 资料版本：
-                {document.version}
-              </small>
-              {document.can_write && (
-                <div class="toolbar">
-                  <button
-                    class="secondary"
-                    onClick={() =>
-                      run(() =>
-                        request(`/company-directory/${mid}/facts/${fact.id}/review`, {
-                          status: 'verified',
-                        }),
-                      )
-                    }
-                  >
-                    确认此项
-                  </button>
-                  <button
-                    class="secondary"
-                    onClick={() =>
-                      run(() =>
-                        request(`/company-directory/${mid}/facts/${fact.id}/review`, {
-                          status: 'rejected',
-                        }),
-                      )
-                    }
-                  >
-                    不采用
-                  </button>
-                </div>
-              )}
-            </div>
-          ))}
+          {!reviewedVersion && <h4>结构化提取 · 逐项核对</h4>}
+          {reviewedVersion ? <>
+            {verified > 0 && <DocumentHighlights mid={mid} document={document} request={request} />}
+            {!!pending.length && <details><summary><span>待核对条目</span> ({pending.length})</summary>{pending.map(renderFact)}</details>}
+            {!!reviewed.length && <details><summary><span>查看核对明细与原文</span> ({reviewed.length})</summary>{reviewed.map(renderFact)}</details>}
+          </> : facts.map(renderFact)}
         </div>
       )}
       {!facts.length && <p class="notice">尚无结构化提取项。上传后模型会解析；历史文件可点击“重新解析”。</p>}

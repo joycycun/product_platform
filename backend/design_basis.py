@@ -25,7 +25,9 @@ def register(app,user,access):
         baselines=[r for kind in ('baseline','product_tone') if (r:=db.latest(pid,kind))]
         with db.connect() as c:prd=approved_prd(pid,c)
         versions=[r for r in rows if r['kind']=='prd']
-        return {'needs':needs,'baselines':baselines,'approved_prd':prd,'prd_version':next((i+1 for i,r in enumerate(versions) if prd and r['id']==prd['id']),None)}
+        from . import engineering_drafts
+        with db.connect() as c:engineers=engineering_drafts.engineers(c,pid)
+        return {'engineers':engineers,'needs':needs,'baselines':baselines,'approved_prd':prd,'prd_version':next((i+1 for i,r in enumerate(versions) if prd and r['id']==prd['id']),None)}
 
     @app.get('/api/projects/{pid}/prd/files')
     def prd_files(pid:str,u=Depends(user)):

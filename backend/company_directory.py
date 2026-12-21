@@ -1,5 +1,5 @@
 """One company knowledge card per authorized product model, with versioned evidence."""
-import io, json, re, shutil
+import hashlib, io, json, re, shutil
 from pathlib import Path
 from fastapi import Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
@@ -120,6 +120,7 @@ def detail_data(c,model,u,access,product_access):
         if not visible_scope(r['scope_type'],r['scope_id'],u,access,product_access) or not knowledge_control.visible(r['id'],u['roles']):continue
         doc=dict(r);review=knowledge_control.latest(r['id'])
         doc['control']=review or {'status':'pending','ai_allowed':False,'allowed_roles':[]}
+        doc['can_summarize']=knowledge_control.ai_permitted(r['id'],u['roles'])
         doc['can_write']=visible_scope(r['scope_type'],r['scope_id'],u,access,product_access,True)
         doc['download_url']='/api/company-documents/'+r['id'] if r['path'] else ''
         doc['facts']=[dict(f) for f in c.execute('SELECT * FROM company_facts WHERE document_id=? ORDER BY rowid',(r['id'],))]
@@ -203,6 +204,18 @@ class ComponentCreate(s.Strict):
     name:str=Field(min_length=2,max_length=200)
     model:str=Field(default='',max_length=120)
     info:str=Field(default='',max_length=3000)
+class PerformancePoint(s.Strict):
+    text:str=Field(min_length=2,max_length=350)
+    fact_ids:list[str]=Field(min_length=1)
+
+class PerformanceSummary(s.Strict):
+    points:list[PerformancePoint]=Field(min_length=1,max_length=6)
+
+def summary_facts(did):
+    with db.connect() as c:
+        return [dict(row) for row in c.execute(
+            "SELECT id,kind,name,value FROM company_facts WHERE document_id=? AND status='verified' ORDER BY id",(did,))]
+
 class FactReview(s.Strict):
     status:Literal['pending','verified','rejected']
 class ReferenceCreate(s.Strict):
@@ -375,6 +388,36 @@ def register(app,user,access,product_access,require_line):
                 with db.connect() as c:c.execute("UPDATE product_jobs SET status='failed',error=?,finished_at=? WHERE id=?",(str(exc)[:1000],db.now(),jid))
         main.pool.submit(product_run)
         return {'product_job_id':jid}
+
+    @app.post('/api/company-directory/{mid}/documents/{did}/highlights')
+    def document_highlights(mid:str,did:str,language:Literal['zh','en']='zh',u=Depends(user)):
+        def check_access():
+            doc=get_document(did,u)
+            if doc['model_id']!=mid:raise HTTPException(404,'资料不属于该产品')
+            if not knowledge_control.ai_permitted(did,u['roles']):
+                raise HTTPException(403,'此资料版本未授权 AI 使用')
+        check_access()
+        facts=summary_facts(did)
+        if not facts:return {'points':[]}
+        fingerprint=hashlib.sha256(json.dumps(facts,sort_keys=True).encode()).hexdigest()
+        with db.connect() as c:
+            cached=c.execute('SELECT points FROM company_document_highlights WHERE document_id=? AND language=? AND fingerprint=?',
+                             (did,language,fingerprint)).fetchone()
+        if cached:return {'points':json.loads(cached['points'])}
+        result=adapters.model_json(
+            '将已核对条目提炼为最多六条独立、简短的性能要点。优先声学、电气、接口或使用条件等关键性能；'
+            '合并同类信息，保留数值、单位和测试条件。没有性能数据时仅概括已有规格。'
+            '不推断性能或优势，每条用 fact_ids 引用支持它的输入条目。用'+('英文' if language=='en' else '中文')+'撰写。',
+            {'facts':facts},PerformanceSummary)
+        ids={f['id'] for f in facts}
+        if any(not set(p['fact_ids'])<=ids for p in result['points']):
+            raise HTTPException(422,'性能摘要引用了无效的资料条目')
+        check_access()
+        if facts!=summary_facts(did):raise HTTPException(409,'核对内容已更新，请重新生成摘要')
+        with db.connect() as c:
+            c.execute('INSERT OR REPLACE INTO company_document_highlights VALUES(?,?,?,?)',
+                      (did,language,fingerprint,json.dumps(result['points'],ensure_ascii=False)))
+        return result
 
     @app.post('/api/company-directory/{mid}/documents/{did}/extract')
     def extract_document(mid:str,did:str,u=Depends(user)):

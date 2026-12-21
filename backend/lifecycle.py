@@ -71,10 +71,8 @@ def register(app,user,require_line,require_role,access,product_access):
     def products(u=Depends(user)):
         line=require_line(u)
         with db.connect() as c:
-            return [dict(r) for r in c.execute('''SELECT DISTINCT p.* FROM products p
-                WHERE p.line=? AND (EXISTS(SELECT 1 FROM product_members m WHERE m.product_id=p.id AND m.user_id=?)
-                OR EXISTS(SELECT 1 FROM projects j JOIN members m ON m.project_id=j.id WHERE j.product_id=p.id AND m.user_id=?))
-                ORDER BY p.rowid DESC''',(line,u['id'],u['id']))]
+            return [dict(r) for r in c.execute('SELECT * FROM products WHERE line=? AND EXISTS(SELECT 1 FROM line_grants WHERE user_id=? AND line=?) ORDER BY rowid DESC',(line,u['id'],line))]
+
 
     @app.post('/api/products')
     def create_product(body:s.ProductCreate,u=Depends(user)):
@@ -256,6 +254,11 @@ def register(app,user,require_line,require_role,access,product_access):
             project=c.execute('SELECT * FROM projects WHERE id=?',(pid,)).fetchone()
             events=[dict(r)|{'output_ids':json.loads(r['output_ids'])} for r in c.execute('SELECT * FROM stage_events WHERE project_id=? ORDER BY rowid',(pid,))]
             releases=[dict(r) for r in c.execute('SELECT * FROM release_versions WHERE project_id=? ORDER BY rowid',(pid,))]
+            from . import design_basis
+            approved=design_basis.approved_prd(pid,c)
+            reviewers={}
+            for row in c.execute('SELECT a.decision,u.id,u.name FROM project_approvers a JOIN users u ON u.id=a.user_id WHERE a.project_id=?',(pid,)):
+                reviewers.setdefault(row['decision'],[]).append(row['name'])
         from . import main  # reuse immutable project records and current-version rules
         records=db.rows(pid);latest=lambda kind:next((r for r in reversed(records) if r['kind']==kind),None)
         current_needs=main.current_needs(pid);tone=latest('product_tone');baseline=latest('baseline')
@@ -295,7 +298,7 @@ def register(app,user,require_line,require_role,access,product_access):
                                'plan_end':current['plan_end'] if current else None,'actual_done':current['actual_done'] if current else None,
                                'blocker':current['blocker'] if current else '', 'reason':current['reason'] if current else '',
                                'output_ids':current['output_ids'] if current else [],'history':history})
-        return {'product_line': 'PBX' if pbx.is_pbx(pid) else 'PA','hardware_change':pbx.hardware_change(pid),'project_id':pid,'product_id':project['product_id'],'project_type':project['project_type'],'historical_integration_events':[e for e in events if e['stage']=='prototype'],'stages':result,'releases':releases}
+        return {'approved_prd_id':approved['id'] if approved else None,'reviewers':reviewers,'viewer':u['name'],'product_line': 'PBX' if pbx.is_pbx(pid) else 'PA','hardware_change':pbx.hardware_change(pid),'project_id':pid,'product_id':project['product_id'],'project_type':project['project_type'],'historical_integration_events':[e for e in events if e['stage']=='prototype'],'stages':result,'releases':releases}
 
     @app.post('/api/projects/{pid}/stages')
     def add_stage_event(pid:str,b:s.StageEvent,u=Depends(user)):
@@ -305,7 +308,8 @@ def register(app,user,require_line,require_role,access,product_access):
         if b.decision and b.status!='completed':raise ValueError('决定须记录为已完成')
         if b.decision and DECISION_STAGES[b.decision]!=b.stage:raise ValueError('审批决定与生命周期阶段不一致')
         if b.decision:accounts.designated(pid,b.decision,u['id'])
-        if b.decision and not b.output_ids:raise ValueError('审批决定须引用产出物')
+        if b.prd and b.decision!='prd_approval':raise ValueError('请在 PRD 批准节点保存正文')
+        if b.decision and not b.output_ids and not b.prd:raise ValueError('审批决定须引用产出物')
         if b.stage!='development' and b.track!='main':raise ValueError('仅开发阶段支持并行子进度')
         if b.stage=='development' and b.track=='main':raise ValueError('开发阶段须选择软件、硬件或结构')
         if b.stage=='release' and b.status=='completed':raise ValueError('正式发布须使用发布接口')
@@ -315,6 +319,28 @@ def register(app,user,require_line,require_role,access,product_access):
             c.execute('BEGIN IMMEDIATE')
             project=c.execute('SELECT product_id,source_version_id FROM projects WHERE id=?',(pid,)).fetchone()
             if not project:raise ValueError('项目不存在')
+            if b.decision=='release_approval':
+                from . import design_basis
+                reviews=[r for r in design_basis.active(db.rows(pid,'work_item')) if r['data'].get('kind')=='release_review']
+                if reviews:
+                    if reviews[-1]['data'].get('status')!='completed':raise ValueError('请先通过最新发布评审')
+                    approved=design_basis.approved_prd(pid,c)
+                    if not approved or approved['id'] not in b.output_ids:raise ValueError('批准须关联已批准的 PRD')
+                    if reviews[-1]['id'] not in b.output_ids:b.output_ids.append(reviews[-1]['id'])
+            if b.decision=='prd_approval':
+                from . import main, engineering_drafts
+                if b.prd:
+                    engineering_drafts.check_manager(c,pid,u,access)
+                    doc=main.PRDSave(content=b.prd.content,base_id=b.prd.base_id,candidate_id=b.prd.candidate_id,
+                                     note='人工核对并批准')
+                    prd=main.persist_prd(c,pid,doc,u,approve=True)
+                    d=prd['data']
+                    outputs=list(dict.fromkeys([*d['need_ids'],d['baseline_id'],d['tone_id'],prd['id']]))
+                    b=b.model_copy(update={'output_ids':outputs})
+                else:
+                    prd=db.latest(pid,'prd')
+                    if not prd or [r['id'] for r in db.rows(pid,'prd') if r['id'] in b.output_ids]!=[prd['id']]:
+                        raise ValueError('批准时须关联当前保存的 PRD 版本')
             for oid in b.output_ids:
                 if not (c.execute('SELECT 1 FROM records WHERE id=? AND project_id=?',(oid,pid)).fetchone() or
                         c.execute('SELECT 1 FROM files WHERE id=? AND project_id=?',(oid,pid)).fetchone() or
@@ -324,7 +350,11 @@ def register(app,user,require_line,require_role,access,product_access):
             c.execute('INSERT INTO stage_events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (event_id,pid,b.stage,b.track,b.status,b.owner,b.plan_start,b.plan_end,actual,b.blocker,b.reason,
                  json.dumps(b.output_ids),b.decision,u['name'],db.now()))
-        return {'id':event_id,'status':b.status,'decision':b.decision}
+        result={'id':event_id,'status':b.status,'decision':b.decision}
+        if b.prd:
+            result['prd']=prd
+            result.update(engineering_drafts.schedule(pid,prd['id'],b.prd.mode,u,access))
+        return result
 
     @app.post('/api/projects/{pid}/release')
     def publish(pid:str,b:s.ReleaseCreate,u=Depends(user)):
@@ -371,6 +401,8 @@ def register(app,user,require_line,require_role,access,product_access):
                 conclusion=[r for r in current.values() if r['data'].get('kind')=='test_conclusion' and r['data'].get('status')=='completed']
                 review=[r for r in current.values() if r['data'].get('kind')=='release_review' and r['data'].get('status')=='completed']
                 check=[r for r in current.values() if r['data'].get('kind')=='release_check' and r['data'].get('status')=='completed']
+                last_review=next((r for r in reversed(list(current.values())) if r['data'].get('kind')=='release_review'),None)
+                if last_review and last_review['data'].get('status')!='completed':raise ValueError('最新发布评审尚未通过')
                 if not conclusion or not check or not review:raise ValueError('正式发布须有测试结论、资料检查和发布评审记录')
                 latest_excel=next((r for r in reversed(db.rows(pid,'test_run_result'))),None)
                 if latest_excel and latest_excel['data'].get('run_mode')=='demo':
@@ -390,6 +422,8 @@ def register(app,user,require_line,require_role,access,product_access):
             for needed in ('scope_approval','technical_feasibility','prd_approval','verification','release_approval'):
                 if needed not in decisions:raise ValueError('发布缺少确认记录：'+needed)
             if not current_need_ids.issubset(set(decisions['scope_approval']['output_ids'])):raise ValueError('范围批准须引用全部当前确认需求')
+            if modern and any(r['id'] in decisions['release_approval']['output_ids'] and r['data'].get('kind')=='release_review' for r in work) and review[-1]['id'] not in decisions['release_approval']['output_ids']:
+                raise ValueError('发布评审已更新，请重新批准发布')
             if current_trace['proposal_id'] not in decisions['technical_feasibility']['output_ids']:raise ValueError('技术可行决定须引用当前方案')
             if prd['id'] not in decisions['prd_approval']['output_ids']:raise ValueError('PRD 批准记录须引用当前 PRD 版本')
             if prd['id'] not in decisions['release_approval']['output_ids']:raise ValueError('发布批准记录须引用当前 PRD 版本')

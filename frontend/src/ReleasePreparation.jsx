@@ -35,6 +35,20 @@ const ReleasePreparation = defineComponent({
       }
     }
     const items = computed(() => data.value?.items || []);
+    const filter = shallowRef('all');
+    const visible = computed(() =>
+      items.value.filter(
+        (i) =>
+          filter.value === 'all' ||
+          (filter.value === 'mine'
+            ? i.assignment?.data.assignee_id === props.userId && !i.completed
+            : filter.value === 'unassigned'
+              ? !i.assignment?.data.assignee_id
+              : filter.value === 'waiting'
+                ? !!i.assignment?.data.assignee_id && !i.completed
+                : i.completed),
+      ),
+    );
     const done = computed(() => items.value.filter((i) => i.completed).length);
     onMounted(() => {
       watch(
@@ -94,7 +108,27 @@ const ReleasePreparation = defineComponent({
             </p>
           </article>
           {!items.value.length && <p>尚未导入发布准备清单。</p>}
-          {items.value.map((item) => (
+          {!!items.value.length && (
+            <div class="toolbar">
+              {Object.entries({
+                all: '全部资料',
+                mine: '待我上传',
+                unassigned: '未分配',
+                waiting: '待上传',
+                done: '已完成',
+              }).map(([key, title]) => (
+                <button
+                  class={filter.value === key ? '' : 'secondary'}
+                  aria-pressed={filter.value === key}
+                  onClick={() => (filter.value = key)}
+                >
+                  {title}
+                </button>
+              ))}
+            </div>
+          )}
+          {!!items.value.length && !visible.value.length && <p>当前筛选下没有资料。</p>}
+          {visible.value.map((item) => (
             <article
               class="release-item"
               key={item.id}
@@ -102,7 +136,15 @@ const ReleasePreparation = defineComponent({
             >
               <div class="section-top">
                 <h3>{item.title}</h3>
-                <span class="badge">{item.completed ? '已完成' : item.overdue ? '已延期' : '待上传'}</span>
+                <span class="badge">
+                  {item.completed
+                    ? '已完成'
+                    : !item.assignment?.data.assignee_id
+                      ? '未分配'
+                      : item.overdue
+                        ? '已延期'
+                        : '待上传'}
+                </span>
               </div>
               <p>
                 {item.department} · {item.sheet} · 第 {item.row} 行
@@ -145,8 +187,8 @@ const ReleasePreparation = defineComponent({
               )}
               {item.files.map((r) => (
                 <p key={r.id}>
-                  <a href={'/api/files/' + r.data.file_id}>{r.data.filename}</a> · v{r.data.version} · {r.author} ·{' '}
-                  {r.created_at.slice(0, 16).replace('T', ' ')}
+                  <a href={'/api/files/' + r.data.file_id}>{r.data.filename}</a> · v{r.data.version} ·{' '}
+                  {r.author} · {r.created_at.slice(0, 16).replace('T', ' ')}
                 </p>
               ))}
             </article>
@@ -223,7 +265,8 @@ const Assignment = defineComponent({
                   onVnodeMounted={(vnode) =>
                     (vnode.el.value =
                       a.value.assignee_id ||
-                      props.members.find((m) => m.name === props.item.owner && m.roles.includes(role.value))?.id ||
+                      props.members.find((m) => m.name === props.item.owner && m.roles.includes(role.value))
+                        ?.id ||
                       '')
                   }
                 >

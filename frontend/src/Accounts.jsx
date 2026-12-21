@@ -83,7 +83,7 @@ const Accounts = defineComponent({
           roles: roles.value,
           product_lines: lines.value,
           project_ids: projectIds.value,
-          product_ids: productIds.value,
+
           active: active.value,
           password: password.value,
         });
@@ -136,7 +136,7 @@ const Accounts = defineComponent({
         <>
           <p>
             管理员配置业务角色、PA/PBX
-            产品线及具体项目或产品授权。旧项目须先由管理员明确归类，平台不会根据名称猜测产品线。
+            产品档案按产品线授权可见，项目操作按项目角色管理。旧项目须先由管理员明确归类，平台不会根据名称猜测产品线。
           </p>
           {error.value && (
             <p class="error" role="alert">
@@ -276,25 +276,7 @@ const Accounts = defineComponent({
                       </label>
                     ))}
                 </fieldset>
-                <fieldset>
-                  <legend>可访问产品档案</legend>
-                  {products.value
-                    .filter((p) => lines.value.includes(p.line || ''))
-                    .map((p) => (
-                      <label class="check" key={p.id}>
-                        <input
-                          type="checkbox"
-                          checked={productIds.value.includes(p.id)}
-                          onInput={() =>
-                            toggle(p.id, productIds.value, (next) => {
-                              productIds.value = next;
-                            })
-                          }
-                        />
-                        {p.name} · {p.line}
-                      </label>
-                    ))}
-                </fieldset>
+
                 <label class="check">
                   <input
                     type="checkbox"
@@ -324,7 +306,7 @@ const Accounts = defineComponent({
                     </p>
                     <small>
                       {a.product_lines?.join('、') || '无产品线'} · {a.project_ids?.length || 0} 个项目 ·{' '}
-                      {a.product_ids?.length || 0} 个产品
+                      已授权产品线内全部产品
                     </small>
                   </div>
                   <button disabled={busy.value} onClick={() => edit(a)}>

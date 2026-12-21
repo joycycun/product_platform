@@ -189,7 +189,11 @@ const LifecyclePanel = defineComponent({
                               : recordTab.value[row?.kind] || stageTab.value[item.stage];
                           return row ? (
                             props.availableTabs?.includes(destination) ? (
-                              <button class="secondary" key={id} onClick={() => props.onNavigate(destination)}>
+                              <button
+                                class="secondary"
+                                key={id}
+                                onClick={() => props.onNavigate(destination)}
+                              >
                                 {evidenceLabel(row)}
                               </button>
                             ) : (
@@ -312,7 +316,11 @@ const LifecyclePanel = defineComponent({
                     <div class="grid">
                       <label>
                         计划开始
-                        <input type="date" value={start.value} onInput={(e) => (start.value = e.target.value)} />
+                        <input
+                          type="date"
+                          value={start.value}
+                          onInput={(e) => (start.value = e.target.value)}
+                        />
                       </label>
                       <label>
                         计划结束
@@ -321,7 +329,11 @@ const LifecyclePanel = defineComponent({
                     </div>
                     <label>
                       实际完成
-                      <input type="date" value={actual.value} onInput={(e) => (actual.value = e.target.value)} />
+                      <input
+                        type="date"
+                        value={actual.value}
+                        onInput={(e) => (actual.value = e.target.value)}
+                      />
                     </label>
                     <label>
                       阻塞原因
@@ -336,17 +348,27 @@ const LifecyclePanel = defineComponent({
                         onInput={(e) => (reason.value = e.target.value)}
                       />
                     </label>
-                    <label>
-                      业务决定
-                      <select value={decision.value} onChange={(e) => (decision.value = e.target.value)}>
-                        <option value="">仅记录进度</option>
-                        {Object.entries(decisions).map(([key, label]) => (
-                          <option key={key} value={key}>
-                            {label}
-                          </option>
+                    <p>此处只记录进度。请前往对应页面审核。</p>
+                    <div class="toolbar">
+                      {{ scope: [34], solution_prd: [16, 7], testing: [44], release_readiness: [22, 23] }[
+                        stage.value
+                      ]
+                        ?.filter((id) => props.availableTabs?.includes(id))
+                        .map((id) => (
+                          <button type="button" class="secondary" onClick={() => props.onNavigate(id)}>
+                            {
+                              {
+                                34: '需求范围',
+                                16: '技术评估',
+                                7: 'PRD 文档',
+                                44: '测试结论',
+                                22: '发布准备',
+                                23: '发布评审',
+                              }[id]
+                            }
+                          </button>
                         ))}
-                      </select>
-                    </label>
+                    </div>
                     <fieldset>
                       <legend>关联产出物</legend>
                       {choices.value.map((r) => (
@@ -377,7 +399,10 @@ const LifecyclePanel = defineComponent({
                 <p>
                   已发布：
                   {timeline.value.releases
-                    .map((v) => `${v.hardware_version || '—'} / ${v.firmware_version || '—'}（${v.released_at}）`)
+                    .map(
+                      (v) =>
+                        `${v.hardware_version || '—'} / ${v.firmware_version || '—'}（${v.released_at}）`,
+                    )
                     .join('、')}
                 </p>
               )}

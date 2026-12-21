@@ -36,9 +36,6 @@ def register(app,user,password_hash):
         for pid in b.project_ids:
             row=c.execute('SELECT product_line FROM projects WHERE id=?',(pid,)).fetchone()
             if not row or row['product_line'] not in lines:raise ValueError('项目未归类或不在账户获授权产品线内')
-        for product_id in b.product_ids:
-            row=c.execute('SELECT line FROM products WHERE id=?',(product_id,)).fetchone()
-            if not row or row['line'] not in lines:raise ValueError('产品不在账户获授权产品线内')
         primary='admin' if is_admin else roles[0]
         c.execute('INSERT INTO account_settings VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET role=excluded.role,active=excluded.active',(uid,primary,int(b.active)))
         c.execute('DELETE FROM account_roles WHERE user_id=?',(uid,))
@@ -50,8 +47,6 @@ def register(app,user,password_hash):
         for pid in set(b.project_ids):
             c.execute('INSERT INTO members VALUES(?,?,?) ON CONFLICT(project_id,user_id) DO NOTHING',(pid,uid,primary))
             c.executemany('INSERT INTO project_role_grants VALUES(?,?,?)',[(pid,uid,role) for role in roles])
-        c.execute("DELETE FROM product_members WHERE user_id=? AND role<>'owner'",(uid,))
-        c.executemany('INSERT INTO product_members VALUES(?,?,?) ON CONFLICT(product_id,user_id) DO NOTHING',[(product_id,uid,'member') for product_id in set(b.product_ids)])
         if b.password:c.execute('UPDATE users SET password=? WHERE id=?',(password_hash(b.password),uid))
         c.execute('DELETE FROM sessions WHERE user_id=?',(uid,))
         c.execute('INSERT INTO admin_audit VALUES(?,?,?,?,?)',(db.uid(),u['name'],'配置账户权限',uid,db.now()))
