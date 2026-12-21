@@ -209,7 +209,7 @@ class PerformancePoint(s.Strict):
     fact_ids:list[str]=Field(min_length=1)
 
 class PerformanceSummary(s.Strict):
-    points:list[PerformancePoint]=Field(min_length=1,max_length=6)
+    points:list[PerformancePoint]=Field(min_length=1,max_length=10)
 
 def summary_facts(did):
     with db.connect() as c:
@@ -399,16 +399,16 @@ def register(app,user,access,product_access,require_line):
         check_access()
         facts=summary_facts(did)
         if not facts:return {'points':[]}
-        fingerprint=hashlib.sha256(json.dumps(facts,sort_keys=True).encode()).hexdigest()
+        prompt=(
+            '将已核对条目提炼为最多十条独立、简短但有效的性能要点。优先声学、电气、接口、尺寸或使用条件等关键性能；'
+            '合并同类信息，保留数值、单位和测试条件。没有性能数据时仅概括已有规格。'
+            '不推断性能或优势，每条用 fact_ids 引用支持它的输入条目。用'+('英文' if language=='en' else '中文')+'撰写。')
+        fingerprint=hashlib.sha256(json.dumps([prompt,facts,PerformanceSummary.model_json_schema()],sort_keys=True).encode()).hexdigest()
         with db.connect() as c:
             cached=c.execute('SELECT points FROM company_document_highlights WHERE document_id=? AND language=? AND fingerprint=?',
                              (did,language,fingerprint)).fetchone()
         if cached:return {'points':json.loads(cached['points'])}
-        result=adapters.model_json(
-            '将已核对条目提炼为最多六条独立、简短的性能要点。优先声学、电气、接口或使用条件等关键性能；'
-            '合并同类信息，保留数值、单位和测试条件。没有性能数据时仅概括已有规格。'
-            '不推断性能或优势，每条用 fact_ids 引用支持它的输入条目。用'+('英文' if language=='en' else '中文')+'撰写。',
-            {'facts':facts},PerformanceSummary)
+        result=adapters.model_json(prompt,{'facts':facts},PerformanceSummary)
         ids={f['id'] for f in facts}
         if any(not set(p['fact_ids'])<=ids for p in result['points']):
             raise HTTPException(422,'性能摘要引用了无效的资料条目')
