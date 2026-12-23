@@ -140,6 +140,12 @@ def init():
         CREATE TABLE IF NOT EXISTS company_facts(id TEXT PRIMARY KEY,document_id TEXT NOT NULL,component_id TEXT,
             kind TEXT NOT NULL,name TEXT NOT NULL,value TEXT NOT NULL,quote TEXT NOT NULL,page INTEGER,
             status TEXT NOT NULL,reviewed_by TEXT NOT NULL,created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS removed_components(
+            component_id TEXT PRIMARY KEY REFERENCES company_components(id) ON DELETE CASCADE,
+            removed_by TEXT NOT NULL, removed_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS removed_approvals(
+            event_id TEXT PRIMARY KEY REFERENCES stage_events(id) ON DELETE CASCADE,
+            removed_by TEXT NOT NULL, removed_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS company_document_highlights(
             document_id TEXT NOT NULL REFERENCES company_documents(id) ON DELETE CASCADE,
             language TEXT NOT NULL, fingerprint TEXT NOT NULL, points TEXT NOT NULL,

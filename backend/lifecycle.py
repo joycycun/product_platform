@@ -6,6 +6,32 @@ from fastapi import Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from . import db, schemas as s, file_assets, catalog, adapters, accounts, knowledge_control
 
+def approval_key(event):
+    outputs = event['output_ids']
+    if isinstance(outputs, str):
+        outputs = json.loads(outputs)
+    return event['decision'], event['author'], frozenset(outputs)
+
+
+def duplicate_approvals(events):
+    seen = set()
+    duplicates = set()
+    for event in reversed(events):
+        if not event['decision'] or event['status'] != 'completed':
+            continue
+        key = approval_key(event)
+        if key in seen:
+            duplicates.add(event['id'])
+        seen.add(key)
+    return duplicates
+
+
+def active_events(c, pid):
+    return [dict(row) | {'output_ids': json.loads(row['output_ids'])}
+            for row in c.execute("""SELECT * FROM stage_events WHERE project_id=?
+                AND id NOT IN (SELECT event_id FROM removed_approvals) ORDER BY rowid""", (pid,))]
+
+
 STAGES=('requirements','positioning','scope','solution_prd','development','testing','release_readiness','release')
 DECISION_ROLES={'scope_approval':('product',),'technical_feasibility':('engineering',),'prd_approval':('product',),
                 'verification':('test','engineering'),'release_approval':('product','release'),'support_ready':('support',),
@@ -248,11 +274,15 @@ def register(app,user,require_line,require_role,access,product_access):
 
     @app.get('/api/projects/{pid}/timeline')
     def timeline(pid:str,u=Depends(user)):
-        access(pid,u)
+        membership = access(pid,u)
         if set(u['roles'])=={'contractor'}:raise HTTPException(403,'外包账户无权查看完整项目时间线')
         with db.connect() as c:
             project=c.execute('SELECT * FROM projects WHERE id=?',(pid,)).fetchone()
-            events=[dict(r)|{'output_ids':json.loads(r['output_ids'])} for r in c.execute('SELECT * FROM stage_events WHERE project_id=? ORDER BY rowid',(pid,))]
+            events = active_events(c, pid)
+            if u['account_role'] == 'admin' and membership != 'viewer' and u['roles']:
+                duplicates = duplicate_approvals(events)
+                for event in events:
+                    event['can_delete_duplicate'] = event['id'] in duplicates
             releases=[dict(r) for r in c.execute('SELECT * FROM release_versions WHERE project_id=? ORDER BY rowid',(pid,))]
             from . import design_basis
             approved=design_basis.approved_prd(pid,c)
@@ -300,6 +330,18 @@ def register(app,user,require_line,require_role,access,product_access):
                                'output_ids':current['output_ids'] if current else [],'history':history})
         return {'approved_prd_id':approved['id'] if approved else None,'reviewers':reviewers,'viewer':u['name'],'product_line': 'PBX' if pbx.is_pbx(pid) else 'PA','hardware_change':pbx.hardware_change(pid),'project_id':pid,'product_id':project['product_id'],'project_type':project['project_type'],'historical_integration_events':[e for e in events if e['stage']=='prototype'],'stages':result,'releases':releases}
 
+    @app.delete('/api/projects/{pid}/stages/{event_id}')
+    def remove_duplicate_approval(pid:str,event_id:str,u=Depends(user)):
+        if u['account_role'] != 'admin':
+            raise HTTPException(403,'仅管理员可删除重复审批')
+        access(pid,u,write=True)
+        with db.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            if event_id not in duplicate_approvals(active_events(c,pid)):
+                raise HTTPException(409,'只能删除同一审批人对相同依据的重复审批，最新记录需保留')
+            c.execute('INSERT INTO removed_approvals VALUES(?,?,?)',(event_id,u['name'],db.now()))
+        return {'id':event_id}
+
     @app.post('/api/projects/{pid}/stages')
     def add_stage_event(pid:str,b:s.StageEvent,u=Depends(user)):
         allowed=DECISION_ROLES[b.decision] if b.decision else STAGE_ROLES[b.stage]
@@ -346,11 +388,19 @@ def register(app,user,require_line,require_role,access,product_access):
                         c.execute('SELECT 1 FROM files WHERE id=? AND project_id=?',(oid,pid)).fetchone() or
                         c.execute('SELECT 1 FROM product_files WHERE id=? AND product_id=?',(oid,project['product_id'])).fetchone()):
                     raise ValueError('产出物不属于当前项目或产品')
-            event_id=db.uid();actual=b.actual_done or (db.now()[:10] if b.status=='completed' else None)
-            c.execute('INSERT INTO stage_events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                (event_id,pid,b.stage,b.track,b.status,b.owner,b.plan_start,b.plan_end,actual,b.blocker,b.reason,
-                 json.dumps(b.output_ids),b.decision,u['name'],db.now()))
-        result={'id':event_id,'status':b.status,'decision':b.decision}
+            previous = None
+            if b.decision:
+                key = (b.decision, u['name'], frozenset(b.output_ids))
+                previous = next((event for event in reversed(active_events(c,pid))
+                                 if event['status']=='completed' and approval_key(event)==key), None)
+            if previous:
+                event_id = previous['id']
+            else:
+                event_id=db.uid();actual=b.actual_done or (db.now()[:10] if b.status=='completed' else None)
+                c.execute('INSERT INTO stage_events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                    (event_id,pid,b.stage,b.track,b.status,b.owner,b.plan_start,b.plan_end,actual,b.blocker,b.reason,
+                     json.dumps(b.output_ids),b.decision,u['name'],db.now()))
+        result={'id':event_id,'status':b.status,'decision':b.decision,'duplicate':bool(previous)}
         if b.prd:
             result['prd']=prd
             result.update(engineering_drafts.schedule(pid,prd['id'],b.prd.mode,u,access))

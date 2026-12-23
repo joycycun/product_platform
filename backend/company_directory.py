@@ -1,4 +1,5 @@
 """One company knowledge card per authorized product model, with versioned evidence."""
+import unicodedata
 import hashlib, io, json, re, shutil
 from pathlib import Path
 from fastapi import Depends, File, Form, HTTPException, UploadFile
@@ -19,11 +20,22 @@ def model_row(c,line,name,model):
     c.execute('INSERT INTO company_models VALUES(?,?,?,?,?,?)',tuple(item.values()))
     return item
 
+def component_key(name, model):
+    def normalize(value):
+        return ' '.join(unicodedata.normalize('NFKC', value).casefold().split())
+    return normalize(name), normalize(model)
+
+
+def component_removed(c, cid):
+    return bool(cid and c.execute('SELECT 1 FROM removed_components WHERE component_id=?',(cid,)).fetchone())
+
+
 def component_row(c,model_id,scope_type,scope_id,name,model,info=''):
+    if not c.in_transaction:c.execute('BEGIN IMMEDIATE')
     rows=c.execute('SELECT * FROM company_components WHERE model_id=? AND scope_type=? AND scope_id=?',(model_id,scope_type,scope_id)).fetchall()
-    key=(name.strip().casefold(),model.strip().casefold())
+    key=component_key(name,model)
     for row in rows:
-        if (row['name'].strip().casefold(),row['model'].strip().casefold())==key:return dict(row)
+        if component_key(row['name'],row['model'])==key:return dict(row)
     item={'id':db.uid(),'model_id':model_id,'scope_type':scope_type,'scope_id':scope_id,
           'name':name.strip(),'model':model.strip(),'info':info.strip(),'created_at':db.now()}
     c.execute('INSERT INTO company_components VALUES(?,?,?,?,?,?,?,?)',tuple(item.values()))
@@ -116,24 +128,29 @@ def visible_model(c,row,u,access,product_access):
 
 def detail_data(c,model,u,access,product_access):
     docs=[];components=[];notes=[];groups={}
+    removed={r[0] for r in c.execute('SELECT component_id FROM removed_components JOIN company_components ON id=component_id WHERE model_id=?',(model['id'],))}
     for r in c.execute('SELECT * FROM company_documents WHERE model_id=? ORDER BY rowid DESC',(model['id'],)):
         if not visible_scope(r['scope_type'],r['scope_id'],u,access,product_access) or not knowledge_control.visible(r['id'],u['roles']):continue
+        if r['component_id'] in removed:continue
         doc=dict(r);review=knowledge_control.latest(r['id'])
         doc['control']=review or {'status':'pending','ai_allowed':False,'allowed_roles':[]}
         doc['can_summarize']=knowledge_control.ai_permitted(r['id'],u['roles'])
         doc['can_write']=visible_scope(r['scope_type'],r['scope_id'],u,access,product_access,True)
         doc['download_url']='/api/company-documents/'+r['id'] if r['path'] else ''
-        doc['facts']=[dict(f) for f in c.execute('SELECT * FROM company_facts WHERE document_id=? ORDER BY rowid',(r['id'],))]
+        doc['facts']=[dict(f) for f in c.execute('SELECT * FROM company_facts WHERE document_id=? ORDER BY rowid',(r['id'],)) if f['component_id'] not in removed]
         docs.append(doc)
     for r in c.execute('SELECT * FROM company_components WHERE model_id=? ORDER BY rowid',(model['id'],)):
         if visible_scope(r['scope_type'],r['scope_id'],u,access,product_access):
-            key=(r['name'].strip().casefold(),r['model'].strip().casefold())
+            if r['id'] in removed:continue
+            key=component_key(r['name'],r['model'])
             if key not in groups:groups[key]=dict(r)|{'source_ids':[r['id']],
                 'can_write':visible_scope(r['scope_type'],r['scope_id'],u,access,product_access,True)}
             else:groups[key]['source_ids'].append(r['id'])
+            writable=visible_scope(r['scope_type'],r['scope_id'],u,access,product_access,True)
+            groups[key]['can_delete']=groups[key].get('can_delete',True) and u.get('account_role')=='admin' and writable
     components=list(groups.values())
     for r in c.execute('SELECT * FROM company_notes WHERE model_id=? ORDER BY rowid DESC',(model['id'],)):
-        if visible_scope(r['scope_type'],r['scope_id'],u,access,product_access):notes.append(dict(r))
+        if r['component_id'] not in removed and visible_scope(r['scope_type'],r['scope_id'],u,access,product_access):notes.append(dict(r))
     product_links=[]
     for product in c.execute('SELECT id,name,model FROM products WHERE line=?',(model['line'],)):
         if product['model'].strip() and model_key(product['name'],product['model'])==model['model_key'] and visible_scope('product',product['id'],u,access,product_access):
@@ -214,7 +231,7 @@ class PerformanceSummary(s.Strict):
 def summary_facts(did):
     with db.connect() as c:
         return [dict(row) for row in c.execute(
-            "SELECT id,kind,name,value FROM company_facts WHERE document_id=? AND status='verified' ORDER BY id",(did,))]
+            "SELECT id,kind,name,value FROM company_facts WHERE document_id=? AND status='verified' AND (component_id IS NULL OR component_id NOT IN (SELECT component_id FROM removed_components)) ORDER BY id",(did,))]
 
 class FactReview(s.Strict):
     status:Literal['pending','verified','rejected']
@@ -236,6 +253,9 @@ def register(app,user,access,product_access,require_line):
         if not row or not visible_scope(row['scope_type'],row['scope_id'],u,access,product_access,write):
             raise HTTPException(404,'资料版本不存在或无访问权限')
         get_model(row['model_id'],u)
+        if write:
+            with db.connect() as c:
+                if component_removed(c,row['component_id']):raise HTTPException(409,'部件已删除')
         if not write and not knowledge_control.visible(did,u['roles']):raise HTTPException(404,'资料版本不存在或无访问权限')
         return dict(row)
 
@@ -284,9 +304,29 @@ def register(app,user,access,product_access,require_line):
                   c.execute('SELECT line FROM products WHERE id=?',(scope_id,)).fetchone()['line'])
             if line!=model['line']:raise ValueError('部件与产品不在同一产品线')
             component=component_row(c,mid,scope_type,scope_id,b.name,b.model,b.info)
-            if b.info.strip():c.execute('INSERT INTO company_notes VALUES(?,?,?,?,?,?,?,?)',
-                (db.uid(),mid,component['id'],scope_type,scope_id,b.info.strip(),db.now(),u['name']))
+            if component_removed(c,component['id']):
+                raise HTTPException(409,'部件已删除')
+            if b.info.strip():
+                existing = c.execute('SELECT 1 FROM company_notes WHERE component_id=? AND summary=?',
+                                     (component['id'],b.info.strip())).fetchone()
+                if not existing:
+                    c.execute('INSERT INTO company_notes VALUES(?,?,?,?,?,?,?,?)',
+                              (db.uid(),mid,component['id'],scope_type,scope_id,b.info.strip(),db.now(),u['name']))
         return component
+
+    @app.delete('/api/company-directory/{mid}/components/{cid}')
+    def delete_component(mid:str,cid:str,u=Depends(user)):
+        if u['account_role']!='admin':raise HTTPException(403,'仅管理员可删除部件')
+        model=get_model(mid,u)
+        with db.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            parts=detail_data(c,model,u,access,product_access)['components']
+            part=next((p for p in parts if cid in p['source_ids']),None)
+            if not part:raise HTTPException(404,'部件不存在或无访问权限')
+            if not part['can_delete']:raise HTTPException(403,'无权修改该项目或产品')
+            c.executemany('INSERT INTO removed_components VALUES(?,?,?)',
+                          [(source,u['name'],db.now()) for source in part['source_ids']])
+        return {'id':cid}
 
     @app.get('/api/company-directory/{mid}/components/{cid}')
     def component_detail(mid:str,cid:str,u=Depends(user)):
@@ -330,6 +370,7 @@ def register(app,user,access,product_access,require_line):
             path.write_bytes(blob)
             with db.connect() as c:
                 c.execute('BEGIN IMMEDIATE')
+                if component_removed(c,component_id):raise HTTPException(409,'部件已删除')
                 current=c.execute('SELECT id FROM company_documents WHERE previous_id=?',(previous_id,)).fetchone() if previous_id else None
                 if current:raise HTTPException(409,'文件已有更新版本，请刷新页面')
                 version=str(int(previous['version'])+1) if previous and previous['version'].isdigit() else '1'
@@ -394,6 +435,8 @@ def register(app,user,access,product_access,require_line):
         def check_access():
             doc=get_document(did,u)
             if doc['model_id']!=mid:raise HTTPException(404,'资料不属于该产品')
+            with db.connect() as c:
+                if component_removed(c,doc['component_id']):raise HTTPException(409,'部件已删除')
             if not knowledge_control.ai_permitted(did,u['roles']):
                 raise HTTPException(403,'此资料版本未授权 AI 使用')
         check_access()
@@ -459,7 +502,8 @@ def register(app,user,access,product_access,require_line):
         with db.connect() as c:
             line=c.execute('SELECT product_line FROM projects WHERE id=?',(b.project_id,)).fetchone()['product_line']
             if line!=model['line']:raise ValueError('引用项目与产品不在同一产品线')
-            facts=[r['id'] for r in c.execute("SELECT id FROM company_facts WHERE document_id=? AND status='verified'",(doc['id'],))]
+            if component_removed(c,doc['component_id']) or component_removed(c,b.component_id):raise HTTPException(409,'部件已删除')
+            facts=[r['id'] for r in c.execute("SELECT id FROM company_facts WHERE document_id=? AND status='verified' AND (component_id IS NULL OR component_id NOT IN (SELECT component_id FROM removed_components))",(doc['id'],))]
         if not facts:raise ValueError('至少核对一项结构化信息后才能引用到项目')
         return db.add(b.project_id,'company_reference',{'model_id':mid,'product_name':model['name'],'product_model':model['model'],
             'component_id':b.component_id,'document_id':doc['id'],'document_version':doc['version'],

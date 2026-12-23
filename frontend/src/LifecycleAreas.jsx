@@ -2038,6 +2038,21 @@ export const MilestoneDecision = defineComponent({
                             ),
                         )}
                     {event.created_at.slice(0, 16)} · {event.author} · {event.owner} · {event.reason}
+                    {event.can_delete_duplicate && (
+                      <button class="danger" disabled={busy.value} onClick={async () => {
+                        busy.value = true;
+                        error.value = '';
+                        try {
+                          await props.request(`/projects/${props.pid}/stages/${event.id}`, undefined, 'DELETE');
+                          timeline.value = await props.request('/projects/' + props.pid + '/timeline');
+                          await props.refresh();
+                        } catch (ex) {
+                          error.value = ex.message;
+                        } finally {
+                          busy.value = false;
+                        }
+                      }}>删除重复审批</button>
+                    )}
                   </p>
                 ))}
             </details>
@@ -2074,6 +2089,7 @@ export const MilestoneDecision = defineComponent({
                     });
                     timeline.value = await props.request('/projects/' + props.pid + '/timeline');
                     await props.refresh();
+                    if (result.duplicate) error.value = '相同依据已审批，已保留原审批记录。';
                     if (result.prd) {
                       props.onApproved(result.prd);
                       document.querySelector('.prd-analysis')?.scrollIntoView({ block: 'center' });

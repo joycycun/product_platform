@@ -196,7 +196,11 @@ def agent_context(pid,u):
             data=r['data'];did=data['document_id']
             with db.connect() as c:
                 doc=c.execute('SELECT * FROM company_documents WHERE id=?',(did,)).fetchone()
-                facts=[dict(f) for f in c.execute("SELECT kind,name,value,quote,page FROM company_facts WHERE document_id=? AND status='verified'",(did,))]
+                if not doc or company_directory.component_removed(c,doc['component_id']) or company_directory.component_removed(c,data.get('component_id')):
+                    continue
+                facts=[dict(f) for f in c.execute("""SELECT kind,name,value,quote,page FROM company_facts
+                    WHERE document_id=? AND status='verified'
+                    AND (component_id IS NULL OR component_id NOT IN (SELECT component_id FROM removed_components))""",(did,))]
             if not doc or not knowledge_control.ai_permitted(did,u['roles']) or not facts:continue
             if not company_directory.visible_scope(doc['scope_type'],doc['scope_id'],u,access,product_access):continue
             r=r|{'source':{'id':did,'kind':'company_document','data':{'title':doc['title'],
@@ -965,7 +969,14 @@ class Review(s.Strict):
 @app.post('/api/projects/{pid}/reviews')
 def review(pid:str,b:Review,u=Depends(user)):
     access(pid,u,roles=['owner','product','engineering']);db.record(b.target_id,pid)
-    return db.add(pid,'review',b.model_dump(),u['name'])
+    with db.connect() as c:
+        c.execute('BEGIN IMMEDIATE')
+        previous = next((row for row in reversed(db.rows(pid,'review'))
+                         if row['data'].get('target_id')==b.target_id
+                         and row['data'].get('discipline')==b.discipline), None)
+        if previous and previous['author']==u['name'] and previous['data']==b.model_dump():
+            return previous
+        return db.add(pid,'review',b.model_dump(),u['name'],c)
 @app.post('/api/projects/{pid}/proposals/{rid}/select')
 def select(pid:str,rid:str,u=Depends(user)):
     access(pid,u,roles=['owner','product']);r=db.record(rid,pid,'proposal')
@@ -974,7 +985,14 @@ def select(pid:str,rid:str,u=Depends(user)):
     if not reviews:raise ValueError('请先提交至少一条评审意见')
     if any(r['data']['conclusion']=='否决' for r in {r['data']['discipline']:r for r in reviews}.values()):raise ValueError('该方案仍有专业评审为否决，请先解决对应评审')
     if not any(r['data']['conclusion']=='通过' for r in reviews):raise ValueError('至少需要一条通过评审，才可确认最终方案')
-    selection=db.add(pid,'selection',{'proposal_id':rid,'status':'product_confirmed','confirmed_by':u['name'],'review_ids':[r['id'] for r in reviews]},u['name'])
+    with db.connect() as c:
+        c.execute('BEGIN IMMEDIATE')
+        current = db.latest(pid,'selection')
+        review_ids = [review['id'] for review in reviews]
+        if current and current['data'].get('proposal_id') == rid and current['data'].get('review_ids') == review_ids:
+            return current
+        selection=db.add(pid,'selection',{'proposal_id':rid,'status':'product_confirmed',
+                         'confirmed_by':u['name'],'review_ids':review_ids},u['name'],c)
     return selection
 
 PROFILE_LABELS={'industry':'行业','scenario':'使用场景','region':'地区','scale':'客户规模','buyer':'采购角色','needs':'关键需求','budget':'预算范围','exclusions':'排除条件'}

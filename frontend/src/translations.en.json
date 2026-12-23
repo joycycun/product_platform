@@ -1,4 +1,8 @@
 {
+  "删除部件": "Delete component",
+  "删除重复审批": "Delete duplicate approval",
+  "相同依据已审批，已保留原审批记录。": "Already approved on the same evidence. The original approval was retained.",
+  "部件已删除": "This component has been deleted.",
   "AI 性能摘要": "AI performance highlights",
   "已核对要点": "Verified highlights",
   "正在整理性能摘要…": "Summarizing performance…",

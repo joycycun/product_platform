@@ -1,5 +1,6 @@
 import { computed, shallowRef, defineComponent, watch, onMounted } from 'vue';
 import DocumentHighlights from './DocumentHighlights.vue';
+import { interfaceLanguage } from './i18n';
 import FilePicker from './FilePicker.vue';
 import { ArrowLeft, BookOpen, FileText, Package, Plus, Search, UploadCloud } from 'lucide-vue-next';
 const ReviewControl = defineComponent({
@@ -570,7 +571,8 @@ const CompanyDirectory = defineComponent({
                     <h3>产品部件</h3>
                   </div>
                   {detail.value.components.map((part) => (
-                    <button key={part.id} class="directory-part-row" onClick={() => openComponent(part.id)}>
+                    <div key={part.id} style={{display:'flex',alignItems:'center',gap:'8px'}}>
+                    <button style={{minWidth:0}} class="directory-part-row" onClick={() => openComponent(part.id)}>
                       <span class="directory-model-icon">
                         <Package size={18} />
                       </span>
@@ -585,6 +587,16 @@ const CompanyDirectory = defineComponent({
                       </span>
                       <span>查看详情 →</span>
                     </button>
+                    {part.can_delete && (
+                      <button class="danger" disabled={busy.value} style={{flexShrink:0}}
+                        onClick={() => {
+                          if (window.confirm((interfaceLanguage.value === 'en'
+                            ? 'Remove this component and its documents from the directory? Historical references will be retained.'
+                            : '从目录删除此部件及其关联资料？历史引用会保留。') + '\n' + part.name + ' ' + part.model))
+                            run(() => props.request(`/company-directory/${detail.value.id}/components/${part.id}`, undefined, 'DELETE'));
+                        }}>删除部件</button>
+                    )}
+                    </div>
                   ))}
                   {!detail.value.components.length && (
                     <p class="notice">尚未登记部件。可逐个填写型号和信息，并单独上传 Datasheet。</p>
@@ -605,7 +617,8 @@ const CompanyDirectory = defineComponent({
                               model: partModel.value,
                               info: partInfo.value,
                             }),
-                          ).then(() => {
+                          ).then((saved) => {
+                            if (!saved) return;
                             partName.value = '';
                             partModel.value = '';
                             partInfo.value = '';

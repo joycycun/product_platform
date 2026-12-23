@@ -214,6 +214,12 @@ const LifecyclePanel = defineComponent({
                           {event.created_at.slice(0, 10)} · {statuses[event.status]} · {event.author} ·{' '}
                           {event.reason}
                           {event.decision && ' · ' + decisions[event.decision]}
+                          {event.can_delete_duplicate && (
+                            <button class="danger" disabled={busy.value}
+                              onClick={() => submit(() => props.request(`/projects/${props.pid}/stages/${event.id}`, undefined, 'DELETE'))}>
+                              删除重复审批
+                            </button>
+                          )}
                         </p>
                       ))}
                     </details>
